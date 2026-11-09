@@ -1,4 +1,4 @@
-"""OpenSky Network client with OAuth2 authentication and trajectory caching.
+"""OpenSky Network client with OAuth2 authentication, rate limit tracking, and trajectory caching.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ class AircraftState:
 
 
 class OpenSkyClient:
-    """Handles OAuth2 token exchange, state polling, and flight track storage."""
+    """Handles OAuth2 token exchange, state polling, rate limit tracking, and flight tracks."""
 
     TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
     STATES_URL = "https://opensky-network.org/api/states/all"
@@ -53,6 +53,10 @@ class OpenSkyClient:
         self.client_secret: Optional[str] = None
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
+
+        # Rate limit tracking
+        self.rate_limit_remaining: int = 4000
+        self.rate_limit_total: int = 4000
 
         # In-memory history: icao24 -> list of (timestamp, lat, lon, alt_m, velocity_mps, track_deg)
         self.history: Dict[str, List[Tuple[float, float, float, float, float, float]]] = {}
@@ -91,7 +95,7 @@ class OpenSkyClient:
         return self._access_token
 
     def fetch_states(self, bbox: Optional[Tuple[float, float, float, float]] = None) -> List[AircraftState]:
-        """Fetch live aircraft states globally or for a specific bounding box (min_lat, max_lat, min_lon, max_lon)."""
+        """Fetch live aircraft states globally or for a specific bounding box."""
         token = self.get_token()
         headers = {"Authorization": f"Bearer {token}"}
         params = {}
@@ -106,16 +110,21 @@ class OpenSkyClient:
 
         res = requests.get(self.STATES_URL, headers=headers, params=params, timeout=15)
         res.raise_for_status()
+
+        # Update rate limit remaining from OpenSky headers
+        rem_header = res.headers.get("X-Rate-Limit-Remaining")
+        if rem_header is not None:
+            try:
+                self.rate_limit_remaining = int(rem_header)
+            except ValueError:
+                pass
+
         data = res.json()
         raw_states = data.get("states") or []
         query_time = data.get("time", time.time())
 
         active_states: List[AircraftState] = []
         for s in raw_states:
-            # OpenSky state vector indices:
-            # 0: icao24, 1: callsign, 2: origin_country, 3: time_position, 4: last_contact
-            # 5: longitude, 6: latitude, 7: baro_altitude, 8: on_ground, 9: velocity
-            # 10: true_track, 11: vertical_rate, 12: sensors, 13: geo_altitude
             lon, lat = s[5], s[6]
             if lon is None or lat is None:
                 continue
@@ -137,7 +146,7 @@ class OpenSkyClient:
                 timestamp=query_time,
             )
 
-            # Skip grounded planes (only airborne planes produce Doppler flyovers)
+            # Keep airborne moving aircraft
             if not state.on_ground and state.velocity_mps and state.velocity_mps > 20:
                 active_states.append(state)
                 self._update_history(state)
@@ -174,16 +183,3 @@ class OpenSkyClient:
 
         for icao in stale_keys:
             del self.history[icao]
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    client = OpenSkyClient()
-    print("Fetching active airborne flights...")
-    states = client.fetch_states()
-    print(f"Retrieved {len(states)} active airborne flights.")
-    if states:
-        sample = states[0]
-        print(f"Sample: {sample.callsign or sample.icao24} ({sample.origin_country}) at "
-              f"lat={sample.latitude:.3f}, lon={sample.longitude:.3f}, alt={sample.altitude_m:.1f}m, "
-              f"speed={sample.velocity_mps:.1f}m/s")

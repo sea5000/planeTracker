@@ -6,6 +6,7 @@ or replays audio files for simulation/testing, writing into a continuous thread-
 from __future__ import annotations
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -82,30 +83,35 @@ class AudioCaptureStream:
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
 
+        # Audio level monitoring
+        self.current_rms: float = 0.0
+        self.current_peak: float = 0.0
+
     @staticmethod
     def list_devices() -> List[Dict[str, str]]:
         """List available audio capture sources and replay options."""
         devices: List[Dict[str, str]] = [
-            {"id": "default", "name": "Default Microphone / System Audio", "type": "hardware"}
+            {"id": "default", "name": "Default System Audio (Pulse/PipeWire)", "type": "system"}
         ]
 
-        # Enumerate PulseAudio / PipeWire sources
+        # 1. Enumerate ALSA hardware capture cards (arecord -l)
         try:
-            p = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=2)
-            current_name = None
+            p = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=2)
+            pattern = re.compile(r"card (\d+): (\w+) \[(.*?)], device (\d+): (.*?) \[(.*?)]")
             for line in p.stdout.splitlines():
-                line = line.strip()
-                if line.startswith("Name:"):
-                    current_name = line.split(":", 1)[1].strip()
-                elif line.startswith("Description:") and current_name:
-                    desc = line.split(":", 1)[1].strip()
-                    if current_name != "default":
-                        devices.append({"id": current_name, "name": desc, "type": "hardware"})
-                    current_name = None
+                m = pattern.search(line)
+                if m:
+                    card_num, card_id, card_name, dev_num, dev_id, dev_name = m.groups()
+                    device_id = f"plughw:CARD={card_id},DEV={dev_num}"
+                    devices.append({
+                        "id": device_id,
+                        "name": f"🎤 {card_name} ({dev_name})",
+                        "type": "hardware",
+                    })
         except Exception:
             pass
 
-        # Add pre-recorded test clips if present
+        # 2. Add pre-recorded test clips if present
         if os.path.exists("TestAudioClip.m4a"):
             devices.append({"id": "file:TestAudioClip.m4a", "name": "📁 TestAudioClip.m4a (Recorded Flyover)", "type": "file"})
         if os.path.exists("cache/simulated_flyover.wav"):
@@ -156,12 +162,34 @@ class AudioCaptureStream:
         chunk_samples = int(self.sample_rate * 0.1)  # 100ms chunks
         chunk_bytes = chunk_samples * 2  # 16-bit signed PCM = 2 bytes/sample
 
-        cmd = []
+        ffmpeg_bin = shutil.which("ffmpeg") or "/home/linuxbrew/.linuxbrew/bin/ffmpeg"
+
+        # If a file is selected, pre-load it immediately into the ring buffer!
         if self.file_path and os.path.exists(self.file_path):
-            ffmpeg_bin = shutil.which("ffmpeg") or "/home/linuxbrew/.linuxbrew/bin/ffmpeg"
+            try:
+                preload_cmd = [
+                    ffmpeg_bin,
+                    "-i", self.file_path,
+                    "-f", "s16le",
+                    "-ac", "1",
+                    "-ar", str(self.sample_rate),
+                    "-",
+                ]
+                p = subprocess.Popen(preload_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                raw_all, _ = p.communicate()
+                all_samples = np.frombuffer(raw_all, dtype=np.int16).astype(np.float32) / 32768.0
+                if len(all_samples) > 0:
+                    self.buffer.write(all_samples)
+                    self.current_rms = float(np.sqrt(np.mean(all_samples ** 2)))
+                    self.current_peak = float(np.max(np.abs(all_samples)))
+                    logger.info("Pre-loaded %d samples (%.1fs) from %s", len(all_samples), len(all_samples)/self.sample_rate, self.file_path)
+            except Exception as e:
+                logger.warning("Could not pre-load file: %s", e)
+
+            # Continue looping real-time playback
             cmd = [
                 ffmpeg_bin,
-                "-re",  # Read input at native frame rate (realtime simulation)
+                "-re",
                 "-i", self.file_path,
                 "-f", "s16le",
                 "-ac", "1",
@@ -169,7 +197,6 @@ class AudioCaptureStream:
                 "-",
             ]
         else:
-            # Use ALSA arecord
             cmd = [
                 "arecord",
                 "-q",
@@ -186,13 +213,14 @@ class AudioCaptureStream:
                 raw = self._proc.stdout.read(chunk_bytes)
                 if not raw:
                     if self.file_path:
-                        # Loop file in replay mode
-                        logger.info("Looping replay audio file...")
                         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                         continue
                     break
 
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if len(samples) > 0:
+                    self.current_rms = float(np.sqrt(np.mean(samples ** 2)))
+                    self.current_peak = float(np.max(np.abs(samples)))
                 self.buffer.write(samples)
         except Exception as e:
             logger.error("Audio capture loop error: %s", e)

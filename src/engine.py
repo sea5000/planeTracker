@@ -4,6 +4,7 @@ DEM terrain elevations, and Bayesian recursive heatmap updates.
 """
 
 from __future__ import annotations
+import base64
 import logging
 import math
 import threading
@@ -11,11 +12,11 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 import numpy as np
+from scipy import ndimage
 
 from src.audio_capture import AudioCaptureStream
 from src.dem import DEMProvider
 from src.dsp_detector import DopplerDetector, DopplerSignature
-from src.matcher import GridMatcher, ForwardDopplerSynthesizer
 from src.opensky import AircraftState, OpenSkyClient
 
 logger = logging.getLogger(__name__)
@@ -55,12 +56,18 @@ class TrackerEngine:
         self.current_signature: Optional[DopplerSignature] = None
         self.heatmap: List[HeatmapPoint] = []
         self.convergence_score: float = 0.0
-        self.status_message: str = "Initializing..."
+        self.status_message: str = "Initializing engine..."
         self.active_source_id: str = f"file:{audio_file}" if audio_file else audio_source
+
+        # Spectrogram thumbnail for UI waterfall
+        self.waterfall_b64: str = ""
+        self.waterfall_freq_range: Tuple[float, float] = (70.0, 1200.0)
+        self.curve_points: List[Tuple[float, float]] = []  # Normalized (x, y) in [0, 1]
 
         # Worker threads
         self._flight_thread: Optional[threading.Thread] = None
         self._analysis_thread: Optional[threading.Thread] = None
+        self._last_log_time: float = 0.0
 
     def start(self) -> None:
         """Start all background collection and analysis workers."""
@@ -94,8 +101,11 @@ class TrackerEngine:
         """Switch audio input source dynamically from Web UI."""
         with self._lock:
             self.active_source_id = source_id
-            self.status_message = f"Switching audio source to {source_id}..."
+            self.status_message = f"Audio source set to {source_id}"
+            self.current_signature = None
+            self.curve_points = []
         self.audio.switch_source(source_id)
+        print(f"\n🔄 [Audio Ingest] Switched input source to: {source_id}\n", flush=True)
 
     def _flight_poll_loop(self) -> None:
         """Background loop refreshing global ADS-B aircraft positions."""
@@ -105,7 +115,12 @@ class TrackerEngine:
                 with self._lock:
                     self.active_flights = states
                     self.last_flight_poll = time.time()
-                logger.info("Updated %d active flights from OpenSky", len(states))
+                logger.info(
+                    "OpenSky: %d active flights (Quota: %d/%d remaining)",
+                    len(states),
+                    self.opensky.rate_limit_remaining,
+                    self.opensky.rate_limit_total,
+                )
             except Exception as e:
                 logger.warning("OpenSky fetch failed: %s", e)
                 with self._lock:
@@ -119,10 +134,34 @@ class TrackerEngine:
         while self._running:
             try:
                 recent_audio = self.audio.get_latest(45.0)
-                if len(recent_audio) < 16000 * 10:
+                rms = self.audio.current_rms
+                peak = self.audio.current_peak
+
+                # Periodic terminal output
+                now = time.time()
+                if now - self._last_log_time >= 5.0:
+                    self._last_log_time = now
+                    source_desc = self.active_source_id
+                    print(
+                        f"🎙️  [Audio Ingest] Source: {source_desc} | RMS Level: {rms:.4f} (Peak: {peak:.3f}) | Buffer: {len(recent_audio)/16000:.1f}s",
+                        flush=True,
+                    )
+                    if rms < 0.0003 and not self.active_source_id.startswith("file:"):
+                        print(
+                            "    ⚠️ WARNING: Near-zero audio detected! If using a headset/USB mic, select it from the web UI dropdown.",
+                            flush=True,
+                        )
+
+                if len(recent_audio) < 16000 * 8:
                     time.sleep(1.0)
                     continue
 
+                # 1. Compute spectrogram & thumbnail for Web waterfall
+                freqs, times, clean_spec = self.detector.compute_spectrogram(recent_audio)
+                if clean_spec.size > 0:
+                    self._update_waterfall_thumbnail(clean_spec, freqs, times)
+
+                # 2. Run Doppler curve detection
                 sig = self.detector.detect_doppler_candidate(recent_audio)
 
                 with self._lock:
@@ -130,6 +169,10 @@ class TrackerEngine:
                     flights_snapshot = list(self.active_flights)
 
                 if sig:
+                    print(
+                        f"\n🎯 [DOPPLER DETECTED] Flyover at t={sig.t_cpa_rel:.1f}s | f0={sig.f0:.1f}Hz | Speed={sig.estimated_speed_mps:.1f}m/s ({sig.estimated_speed_mps*1.94384:.0f} kts) | Slant={sig.estimated_slant_m:.0f}m",
+                        flush=True,
+                    )
                     self._process_positive_evidence(sig, flights_snapshot)
                 else:
                     self._process_negative_evidence(flights_snapshot)
@@ -137,7 +180,25 @@ class TrackerEngine:
             except Exception as e:
                 logger.error("Error in analysis loop: %s", e, exc_info=True)
 
-            time.sleep(2.0)
+            time.sleep(1.5)
+
+    def _update_waterfall_thumbnail(self, clean_spec: np.ndarray, freqs: np.ndarray, times: np.ndarray) -> None:
+        """Downsample 2D spectrogram to 32x64 uint8 base64 for fast HUD waterfall rendering."""
+        try:
+            target_shape = (32, 64)
+            zoom_factors = (target_shape[0] / clean_spec.shape[0], target_shape[1] / clean_spec.shape[1])
+            resampled = ndimage.zoom(clean_spec, zoom_factors, order=1)
+            # Normalize to 0-255
+            max_val = max(1.0, float(np.percentile(resampled, 99)))
+            u8 = np.clip(resampled / max_val * 255.0, 0, 255).astype(np.uint8)
+            b64 = base64.b64encode(u8.tobytes()).decode("ascii")
+
+            with self._lock:
+                self.waterfall_b64 = b64
+                if len(freqs) > 0:
+                    self.waterfall_freq_range = (float(freqs[0]), float(freqs[-1]))
+        except Exception:
+            pass
 
     def _process_positive_evidence(self, sig: DopplerSignature, flights: List[AircraftState]) -> None:
         """Correlate detected Doppler curve against live aircraft trajectories with DEM elevations."""
@@ -149,14 +210,8 @@ class TrackerEngine:
             if f.velocity_mps and v_min <= f.velocity_mps <= v_max and f.altitude_m < 12000.0
         ]
 
-        logger.info(
-            "Doppler flyover detected! f0=%.1fHz, v_est=%.1fm/s (matching %d/%d flights)",
-            sig.f0, sig.estimated_speed_mps, len(candidate_flights), len(flights)
-        )
-
         new_points: List[HeatmapPoint] = []
-        for flight in candidate_flights[:50]:
-            # Generate candidate radius points
+        for flight in candidate_flights[:60]:
             r_km = min(12.0, max(1.5, sig.estimated_slant_m / 1000.0))
             candidate_coords = []
             for angle in np.linspace(0, 2 * np.pi, 12, endpoint=False):
@@ -164,11 +219,9 @@ class TrackerEngine:
                 d_lon = (r_km / (111.0 * math.cos(math.radians(flight.latitude)))) * math.sin(angle)
                 candidate_coords.append((flight.latitude + d_lat, flight.longitude + d_lon))
 
-            # Query ground elevation via DEM
             elevations = self.dem.get_elevations(candidate_coords)
 
             for (c_lat, c_lon), ground_alt in zip(candidate_coords, elevations):
-                # Slant distance adjustment: plane altitude minus ground elevation
                 true_height = max(50.0, flight.altitude_m - ground_alt)
                 if true_height < 15000.0:
                     new_points.append(
@@ -260,23 +313,52 @@ class TrackerEngine:
 
     def get_state(self) -> dict:
         with self._lock:
+            # Downsample flight markers for map rendering (first 800 active flights)
+            sampled_flights = [
+                [
+                    round(f.latitude, 3),
+                    round(f.longitude, 3),
+                    round(f.track_deg or 0.0, 1),
+                    f.callsign or f.icao24,
+                    round(f.altitude_m, 0),
+                    round(f.velocity_mps or 0.0, 1),
+                ]
+                for f in self.active_flights[:800]
+            ]
+
             return {
                 "status": self.status_message,
                 "flight_count": len(self.active_flights),
                 "last_flight_poll": self.last_flight_poll,
                 "convergence": round(self.convergence_score, 3),
                 "active_source": self.active_source_id,
+                "audio_level": {
+                    "rms": round(self.audio.current_rms, 4),
+                    "peak": round(self.audio.current_peak, 4),
+                },
+                "opensky_limit": {
+                    "remaining": self.opensky.rate_limit_remaining,
+                    "total": self.opensky.rate_limit_total,
+                },
+                "waterfall": {
+                    "b64": self.waterfall_b64,
+                    "f_min": round(self.waterfall_freq_range[0], 1),
+                    "f_max": round(self.waterfall_freq_range[1], 1),
+                },
                 "doppler_active": self.current_signature is not None,
                 "signature": (
                     {
                         "f0": round(self.current_signature.f0, 1),
+                        "t_cpa": round(self.current_signature.t_cpa_rel, 1),
                         "v_est": round(self.current_signature.estimated_speed_mps, 1),
                         "slope": round(self.current_signature.slope_cpa, 2),
                         "confidence": round(self.current_signature.confidence, 2),
+                        "slant_m": round(self.current_signature.estimated_slant_m, 0),
                     }
                     if self.current_signature
                     else None
                 ),
+                "flights": sampled_flights,
                 "heatmap": [
                     {
                         "lat": round(p.lat, 4),

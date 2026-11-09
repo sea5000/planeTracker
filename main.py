@@ -21,9 +21,8 @@ def setup_simulation_audio() -> str:
     sim_path = "cache/simulated_flyover.wav"
     os.makedirs("cache", exist_ok=True)
     if not os.path.exists(sim_path):
-        print("Generating synthetic test flyover audio (f0=130Hz, v=95m/s)...")
+        print("Generating synthetic test flyover audio (f0=130Hz, v=95m/s)...", flush=True)
         audio = generate_synthetic_doppler(duration_sec=60.0, f0=130.0, speed_mps=95.0, slant_dist_cpa=1500.0)
-        # Convert float32 to int16
         audio_int16 = (audio * 32767).astype("<i2")
         with wave.open(sim_path, "wb") as wf:
             wf.setnchannels(1)
@@ -36,7 +35,7 @@ def setup_simulation_audio() -> str:
 def main():
     parser = argparse.ArgumentParser(description="Live Acoustic Doppler Global Plane Locator")
     parser.add_argument("--device", type=str, default="default", help="Audio input device (default: 'default')")
-    parser.add_argument("--file", type=str, default=None, help="Replay audio from WAV/MP3 file")
+    parser.add_argument("--file", type=str, default=None, help="Replay audio from WAV/MP3/M4A file")
     parser.add_argument("--simulate", action="store_true", help="Run with simulated Doppler flyover audio")
     parser.add_argument("--port", type=int, default=8080, help="Web server port (default: 8080)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Web server host (default: 127.0.0.1)")
@@ -51,11 +50,11 @@ def main():
     audio_file = args.file
     if args.simulate:
         audio_file = setup_simulation_audio()
-        print(f"Simulation mode active: streaming test audio from {audio_file}")
+        print(f"Simulation mode active: streaming test audio from {audio_file}", flush=True)
 
-    print("=" * 60)
-    print("🛰️  Acoustic Doppler Plane Locator")
-    print("=" * 60)
+    print("=" * 60, flush=True)
+    print("🛰️  Acoustic Doppler Plane Locator", flush=True)
+    print("=" * 60, flush=True)
 
     engine = TrackerEngine(
         credentials_path="credentials.json",
@@ -68,10 +67,10 @@ def main():
     try:
         run_server(engine, host=args.host, port=args.port)
     except KeyboardInterrupt:
-        print("\nShutting down engine...")
+        print("\nShutting down engine...", flush=True)
     finally:
         engine.stop()
-        print("Shutdown complete.")
+        print("Shutdown complete.", flush=True)
 
 
 if __name__ == "__main__":
