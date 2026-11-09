@@ -72,7 +72,7 @@ class DopplerDetector:
         self,
         sample_rate: int = 16000,
         nperseg: int = 4096,
-        noverlap: int = 3072,
+        noverlap: int = 3328,           # Higher temporal sampling (48ms hop / ~21 fps)
         freq_range: Tuple[float, float] = (70.0, 500.0),
         min_snr_db: float = 1.0,        # Lowered from 3.0 to detect quiet / distant flights
         min_delta_f: float = 6.0,       # Lowered from 15.0 to track high-altitude or low-angle planes

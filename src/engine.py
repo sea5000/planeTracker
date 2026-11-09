@@ -297,8 +297,8 @@ class TrackerEngine:
 
     def _update_waterfall_thumbnail(self, clean_spec: np.ndarray, freqs: np.ndarray, times: np.ndarray) -> None:
         try:
-            # High-resolution waterfall: 96 frequency bins x 192 time steps
-            target_shape = (96, 192)
+            # Increased sampling waterfall: 128 frequency bins x 256 time steps
+            target_shape = (128, 256)
             zoom_factors = (target_shape[0] / clean_spec.shape[0], target_shape[1] / clean_spec.shape[1])
             resampled = ndimage.zoom(clean_spec, zoom_factors, order=1)
             max_val = max(1.0, float(np.percentile(resampled, 99)))
@@ -470,6 +470,8 @@ class TrackerEngine:
                 "min_snr_db": round(self.detector.min_snr_db, 1),
                 "waterfall": {
                     "b64": self.waterfall_b64,
+                    "w": 256,
+                    "h": 128,
                     "f_min": round(self.waterfall_freq_range[0], 1),
                     "f_max": round(self.waterfall_freq_range[1], 1),
                 },

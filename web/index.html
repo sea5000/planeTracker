@@ -133,7 +133,7 @@
     }
     #spectrogramCanvas {
       width: 100%;
-      height: 120px;
+      height: 135px;
       background: #000;
       display: block;
       border-radius: 4px;
@@ -311,7 +311,7 @@
         <button class="zoom-btn" id="sensUltra" onclick="setSensitivity('ultra')">Ultra (Distant 0.6dB)</button>
         <button class="zoom-btn" id="sensNormal" onclick="setSensitivity('normal')">Normal (2.2dB)</button>
       </div>
-      <canvas id="spectrogramCanvas" width="192" height="96"></canvas>
+      <canvas id="spectrogramCanvas" width="256" height="128"></canvas>
       <div class="waterfall-overlay" id="waterfallOverlay">Awaiting acoustic buffer...</div>
     </div>
 
@@ -476,12 +476,16 @@
       }
     }
 
-    function renderWaterfall(b64, signature, fMin, fMax) {
+    function renderWaterfall(b64, signature, fMin, fMax, targetW = 256, targetH = 128) {
       if (!b64) return;
       try {
         const raw = atob(b64);
-        const w = 192;
-        const h = 96;
+        const w = targetW;
+        const h = targetH;
+        if (specCanvas.width !== w || specCanvas.height !== h) {
+          specCanvas.width = w;
+          specCanvas.height = h;
+        }
         const imgData = specCtx.createImageData(w, h);
         for (let y = 0; y < h; y++) {
           for (let x = 0; x < w; x++) {
@@ -730,7 +734,9 @@
 
         // Render Waterfall Spectrogram
         if (data.waterfall) {
-          renderWaterfall(data.waterfall.b64, data.signature, data.waterfall.f_min, data.waterfall.f_max);
+          const targetW = data.waterfall.w || 256;
+          const targetH = data.waterfall.h || 128;
+          renderWaterfall(data.waterfall.b64, data.signature, data.waterfall.f_min, data.waterfall.f_max, targetW, targetH);
           document.getElementById('freqRangeLabel').innerText = `${data.waterfall.f_min} Hz - ${data.waterfall.f_max} Hz`;
         }
 
