@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Optional
+from typing import Dict, List, Optional
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,56 @@ class AudioCaptureStream:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def list_devices() -> List[Dict[str, str]]:
+        """List available audio capture sources and replay options."""
+        devices: List[Dict[str, str]] = [
+            {"id": "default", "name": "Default Microphone / System Audio", "type": "hardware"}
+        ]
+
+        # Enumerate PulseAudio / PipeWire sources
+        try:
+            p = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=2)
+            current_name = None
+            for line in p.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("Name:"):
+                    current_name = line.split(":", 1)[1].strip()
+                elif line.startswith("Description:") and current_name:
+                    desc = line.split(":", 1)[1].strip()
+                    if current_name != "default":
+                        devices.append({"id": current_name, "name": desc, "type": "hardware"})
+                    current_name = None
+        except Exception:
+            pass
+
+        # Add pre-recorded test clips if present
+        if os.path.exists("TestAudioClip.m4a"):
+            devices.append({"id": "file:TestAudioClip.m4a", "name": "📁 TestAudioClip.m4a (Recorded Flyover)", "type": "file"})
+        if os.path.exists("cache/simulated_flyover.wav"):
+            devices.append({"id": "file:cache/simulated_flyover.wav", "name": "⚡ Synthetic Simulation Flyover", "type": "file"})
+
+        return devices
+
+    def switch_source(self, source_id: str) -> None:
+        """Dynamically switch audio source at runtime."""
+        with self._lock:
+            was_running = self._running
+            if was_running:
+                self.stop()
+
+            if source_id.startswith("file:"):
+                self.file_path = source_id.split("file:", 1)[1]
+                self.source = "default"
+            else:
+                self.file_path = None
+                self.source = source_id
+
+            if was_running:
+                self.start()
+            logger.info("Audio source switched to: %s", source_id)
 
     def start(self) -> None:
         """Start capturing in background thread."""
@@ -136,13 +186,12 @@ class AudioCaptureStream:
                 raw = self._proc.stdout.read(chunk_bytes)
                 if not raw:
                     if self.file_path:
-                        # Loop file in simulation mode
-                        logger.info("Reached end of audio file; looping simulation")
+                        # Loop file in replay mode
+                        logger.info("Looping replay audio file...")
                         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                         continue
                     break
 
-                # Convert int16 bytes to float32 in [-1.0, 1.0]
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                 self.buffer.write(samples)
         except Exception as e:
@@ -158,14 +207,3 @@ class AudioCaptureStream:
         """Return the latest N seconds of audio as float32 array."""
         num_samples = int(self.sample_rate * duration_seconds)
         return self.buffer.get_latest(num_samples)
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    print("Testing 2-second audio capture from default mic...")
-    cap = AudioCaptureStream(sample_rate=16000, buffer_seconds=10.0)
-    cap.start()
-    time.sleep(2.0)
-    samples = cap.get_latest(2.0)
-    cap.stop()
-    print(f"Captured {len(samples)} samples. RMS energy: {np.sqrt(np.mean(samples**2)):.5f}, Peak: {np.max(np.abs(samples)):.5f}")

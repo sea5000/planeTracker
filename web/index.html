@@ -10,25 +10,52 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body, html { width: 100%; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: #0b0f19; color: #f3f4f6; overflow: hidden; }
-    #map { width: 100vw; height: 100vh; position: absolute; z-index: 1; }
-    
+    #map { width: 100vw; height: 100vh; position: absolute; z-index: 1; background: #0b0f19; }
+
+    /* Dark Mode OpenStreetMap Tile Filter (Zero API Key Needed!) */
+    .dark-tiles {
+      filter: invert(100%) hue-rotate(180deg) brightness(85%) contrast(110%);
+    }
+
     .hud {
       position: absolute;
       top: 16px;
       left: 16px;
       z-index: 1000;
-      background: rgba(15, 23, 42, 0.88);
-      backdrop-filter: blur(8px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.92);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
       padding: 16px 20px;
-      width: 360px;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+      width: 380px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.6);
     }
-    .hud h1 { font-size: 16px; font-weight: 700; color: #38bdf8; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
-    .hud .status-text { font-size: 13px; color: #94a3b8; margin-bottom: 14px; min-height: 36px; }
+    .hud h1 { font-size: 15px; font-weight: 700; color: #38bdf8; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; display: flex; align-items: center; }
+    .hud .status-text { font-size: 12px; color: #94a3b8; margin-bottom: 12px; min-height: 32px; line-height: 1.4; }
     
-    .metric { display: flex; justify-content: space-between; font-size: 13px; margin: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 4px; }
+    .source-control {
+      margin-bottom: 12px;
+      background: rgba(0, 0, 0, 0.25);
+      border-radius: 8px;
+      padding: 8px 10px;
+      border: 1px solid rgba(255,255,255,0.06);
+    }
+    .source-label { font-size: 11px; font-weight: 600; color: #64748b; text-transform: uppercase; margin-bottom: 4px; display: block; }
+    .source-select {
+      width: 100%;
+      background: #1e293b;
+      color: #38bdf8;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    .source-select:focus { border-color: #38bdf8; }
+
+    .metric { display: flex; justify-content: space-between; font-size: 12px; margin: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 3px; }
     .metric-label { color: #64748b; }
     .metric-value { font-weight: 600; color: #e2e8f0; }
 
@@ -53,7 +80,7 @@
       height: 8px;
       border-radius: 50%;
       background: #22c55e;
-      margin-right: 6px;
+      margin-right: 8px;
       box-shadow: 0 0 8px #22c55e;
     }
   </style>
@@ -63,6 +90,14 @@
 
   <div class="hud">
     <h1><span class="pulse"></span> Acoustic Plane Tracker</h1>
+    
+    <div class="source-control">
+      <span class="source-label">Audio Input Source</span>
+      <select id="deviceSelect" class="source-select" onchange="changeDevice(this.value)">
+        <option value="default">Default Microphone</option>
+      </select>
+    </div>
+
     <div class="status-text" id="statusMsg">Connecting to local engine...</div>
 
     <div class="metric">
@@ -78,7 +113,7 @@
       <span class="metric-value" id="dopplerState">None</span>
     </div>
     
-    <div style="margin-top: 12px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between;">
+    <div style="margin-top: 10px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between;">
       <span>Geolocation Convergence</span>
       <span id="convergencePct" style="font-weight: 600; color: #38bdf8;">0%</span>
     </div>
@@ -86,21 +121,53 @@
       <div class="convergence-bar-fill" id="convergenceBar"></div>
     </div>
     
-    <div id="dopplerBadge" class="doppler-badge">PASSIVE LISTENING</div>
+    <div id="dopplerBadge" class="doppler-badge">PASSIVE LISTENING (SILENCE SIGNAL)</div>
   </div>
 
   <script>
-    // Initialize Dark Leaflet Map
-    const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([30.0, 0.0], 3);
+    // Initialize Dark OpenStreetMap (NO API Key required!)
+    const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([35.0, -40.0], 3);
     L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      subdomains: 'abcd',
+      className: 'dark-tiles'
     }).addTo(map);
 
     let heatLayer = null;
     let markersLayer = L.layerGroup().addTo(map);
+    let devicesLoaded = false;
+
+    async function loadDevices() {
+      try {
+        const res = await fetch('/api/devices');
+        if (!res.ok) return;
+        const devices = await res.json();
+        const select = document.getElementById('deviceSelect');
+        select.innerHTML = '';
+        devices.forEach(d => {
+          const opt = document.createElement('option');
+          opt.value = d.id;
+          opt.innerText = d.name;
+          select.appendChild(opt);
+        });
+        devicesLoaded = true;
+      } catch (err) {
+        console.warn('Could not load devices:', err);
+      }
+    }
+
+    async function changeDevice(deviceId) {
+      try {
+        await fetch('/api/set_device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device: deviceId })
+        });
+      } catch (err) {
+        console.error('Failed to change device:', err);
+      }
+    }
 
     async function pollState() {
       try {
@@ -108,7 +175,15 @@
         if (!res.ok) return;
         const data = await res.json();
 
-        // Update HUD text
+        // Sync dropdown with active source if needed
+        if (devicesLoaded && data.active_source) {
+          const select = document.getElementById('deviceSelect');
+          if (select.value !== data.active_source) {
+            select.value = data.active_source;
+          }
+        }
+
+        // Update HUD
         document.getElementById('statusMsg').innerText = data.status || 'Active';
         document.getElementById('flightCount').innerText = data.flight_count ? data.flight_count.toLocaleString() : '0';
         document.getElementById('candidateCount').innerText = data.heatmap ? data.heatmap.length : '0';
@@ -120,8 +195,8 @@
         const badge = document.getElementById('dopplerBadge');
         if (data.doppler_active && data.signature) {
           badge.className = 'doppler-badge active';
-          badge.innerText = `FLYOVER DETECTED: ${data.signature.f0}Hz @ ${data.signature.v_est}m/s`;
-          document.getElementById('dopplerState').innerText = `${data.signature.f0} Hz`;
+          badge.innerText = `FLYOVER: ${data.signature.f0}Hz @ ${data.signature.v_est}m/s`;
+          document.getElementById('dopplerState').innerText = `${data.signature.f0} Hz (${data.signature.v_est} m/s)`;
         } else {
           badge.className = 'doppler-badge';
           badge.innerText = 'PASSIVE LISTENING (SILENCE SIGNAL)';
@@ -135,25 +210,25 @@
             heatLayer.setLatLngs(heatData);
           } else {
             heatLayer = L.heatLayer(heatData, {
-              radius: 28,
-              blur: 22,
+              radius: 30,
+              blur: 24,
               maxZoom: 12,
               gradient: { 0.2: '#0284c7', 0.5: '#eab308', 0.8: '#ef4444', 1.0: '#ffffff' }
             }).addTo(map);
           }
 
-          // If high convergence, auto-center on top candidate
-          if (conv > 40 && data.heatmap.length > 0) {
+          // Pin marker on top candidate if convergence is building
+          if (conv > 20 && data.heatmap.length > 0) {
             const top = data.heatmap[0];
             markersLayer.clearLayers();
             L.circleMarker([top.lat, top.lon], {
-              radius: 8,
+              radius: 9,
               fillColor: '#38bdf8',
               color: '#ffffff',
               weight: 2,
               opacity: 1,
               fillOpacity: 0.8
-            }).addTo(markersLayer).bindPopup(`<b>Top Candidate</b><br>Flight: ${top.callsign || top.flight_id}`).openPopup();
+            }).addTo(markersLayer).bindPopup(`<b>Top Candidate Zone</b><br>Flight: ${top.callsign || top.flight_id}`).openPopup();
           }
         } else {
           if (heatLayer) {
@@ -167,8 +242,10 @@
       }
     }
 
-    setInterval(pollState, 1500);
-    pollState();
+    loadDevices().then(() => {
+      setInterval(pollState, 1500);
+      pollState();
+    });
   </script>
 </body>
 </html>

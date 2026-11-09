@@ -1,5 +1,5 @@
 """Lightweight HTTP Server for the Acoustic Plane Locator.
-Uses Python's standard library http.server (zero external web frameworks).
+Handles static Web UI assets, JSON state API, and runtime audio device selection.
 """
 
 from __future__ import annotations
@@ -30,14 +30,43 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             state = self.engine.get_state() if self.engine else {"status": "Engine offline"}
             self.wfile.write(json.dumps(state).encode("utf-8"))
+        elif self.path == "/api/devices":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            devices = self.engine.get_devices() if self.engine else []
+            self.wfile.write(json.dumps(devices).encode("utf-8"))
         elif self.path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()
         else:
             super().do_GET()
 
+    def do_POST(self) -> None:
+        if self.path == "/api/set_device":
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length).decode("utf-8")
+            try:
+                data = json.loads(body)
+                source_id = data.get("device")
+                if source_id and self.engine:
+                    self.engine.set_audio_source(source_id)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": True, "active": source_id}).encode("utf-8"))
+                    return
+            except Exception as e:
+                logger.error("Failed to set audio source: %s", e)
+
+            self.send_response(400)
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
     def log_message(self, format, *args):
-        # Suppress spammy polling logs
         if "/api/state" in args[0]:
             return
         super().log_message(format, *args)
