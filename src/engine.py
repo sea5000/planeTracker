@@ -1,6 +1,6 @@
 """Continuous Geolocation Engine.
-Orchestrates live OpenSky flight streaming, audio capture, Doppler detection,
-DEM terrain elevations, and Bayesian recursive heatmap updates.
+Orchestrates multi-source live ADS-B flight feeds (OpenSky, Flightradar24, adsb.fi),
+audio capture, Doppler detection, DEM terrain elevations, and Bayesian recursive heatmap updates.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from scipy import ndimage
 from src.audio_capture import AudioCaptureStream
 from src.dem import DEMProvider
 from src.dsp_detector import DopplerDetector, DopplerSignature
+from src.flight_providers import FlightRadar24Provider, AdsbFiProvider
 from src.opensky import AircraftState, OpenSkyClient
 
 logger = logging.getLogger(__name__)
@@ -39,9 +40,14 @@ class TrackerEngine:
         credentials_path: str = "credentials.json",
         audio_source: str = "default",
         audio_file: Optional[str] = None,
+        flight_source: str = "opensky",
         poll_interval_sec: float = 10.0,
     ):
         self.opensky = OpenSkyClient(credentials_path=credentials_path)
+        self.fr_provider = FlightRadar24Provider()
+        self.adsb_provider = AdsbFiProvider()
+        self.flight_source = flight_source
+
         self.audio = AudioCaptureStream(source=audio_source, file_path=audio_file)
         self.detector = DopplerDetector()
         self.dem = DEMProvider()
@@ -63,7 +69,7 @@ class TrackerEngine:
         # Spectrogram thumbnail for UI waterfall
         self.waterfall_b64: str = ""
         self.waterfall_freq_range: Tuple[float, float] = (70.0, 1200.0)
-        self.curve_points: List[Tuple[float, float]] = []  # Normalized (x, y) in [0, 1]
+        self.curve_points: List[Tuple[float, float]] = []
 
         # Worker threads
         self._flight_thread: Optional[threading.Thread] = None
@@ -98,6 +104,21 @@ class TrackerEngine:
         """Return available audio capture sources and test clips."""
         return AudioCaptureStream.list_devices()
 
+    def get_flight_sources(self) -> List[Dict[str, str]]:
+        """Return available live ADS-B flight feeds."""
+        return [
+            {"id": "opensky", "name": "OpenSky Network (Authenticated OAuth2)"},
+            {"id": "flightradar24", "name": "Flightradar24 (Global Live Feed)"},
+            {"id": "adsb_fi", "name": "adsb.fi (Unfiltered Open Community ADS-B)"},
+        ]
+
+    def set_flight_source(self, source_id: str) -> None:
+        """Switch active ADS-B flight data source."""
+        with self._lock:
+            self.flight_source = source_id
+            self.status_message = f"Switching flight feed to {source_id}..."
+        print(f"\n📡 [Flight Feed] Switched ADS-B source to: {source_id}\n", flush=True)
+
     def pause(self) -> None:
         """Pause audio analysis and continuous heatmap updates."""
         with self._lock:
@@ -120,9 +141,7 @@ class TrackerEngine:
             self.current_signature = None
             self.curve_points = []
             self.status_message = "State reset. Starting fresh scan..."
-        # Reset audio buffer
         self.audio.buffer = self.audio.buffer.__class__(self.audio.buffer.capacity)
-        # If currently playing an audio file, reload it
         if self.active_source_id.startswith("file:"):
             self.audio.switch_source(self.active_source_id)
         print("\n🔄 [Control] Heatmap & state reset to zero.\n", flush=True)
@@ -141,20 +160,31 @@ class TrackerEngine:
         """Background loop refreshing global ADS-B aircraft positions."""
         while self._running:
             try:
-                states = self.opensky.fetch_states()
+                states: List[AircraftState] = []
+                current_src = self.flight_source
+
+                if current_src == "flightradar24":
+                    states = self.fr_provider.fetch_states()
+                elif current_src == "adsb_fi":
+                    states = self.adsb_provider.fetch_states()
+                else:
+                    states = self.opensky.fetch_states()
+
                 with self._lock:
                     self.active_flights = states
                     self.last_flight_poll = time.time()
+
                 logger.info(
-                    "OpenSky: %d active flights (Quota: %d/%d remaining)",
+                    "ADS-B [%s]: %d active flights (OpenSky Quota: %d/%d)",
+                    current_src,
                     len(states),
                     self.opensky.rate_limit_remaining,
                     self.opensky.rate_limit_total,
                 )
             except Exception as e:
-                logger.warning("OpenSky fetch failed: %s", e)
+                logger.warning("Flight fetch [%s] failed: %s", self.flight_source, e)
                 with self._lock:
-                    self.status_message = f"ADS-B Warning: {e}"
+                    self.status_message = f"ADS-B [{self.flight_source}] Warning: {e}"
 
             time.sleep(self.poll_interval_sec)
 
@@ -171,13 +201,12 @@ class TrackerEngine:
                 rms = self.audio.current_rms
                 peak = self.audio.current_peak
 
-                # Periodic terminal output
                 now = time.time()
                 if now - self._last_log_time >= 5.0:
                     self._last_log_time = now
                     source_desc = self.active_source_id
                     print(
-                        f"🎙️  [Audio Ingest] Source: {source_desc} | RMS Level: {rms:.4f} (Peak: {peak:.3f}) | Buffer: {len(recent_audio)/16000:.1f}s",
+                        f"🎙️  [Audio Ingest] Source: {source_desc} | RMS Level: {rms:.4f} (Peak: {peak:.3f}) | Buffer: {len(recent_audio)/16000:.1f}s | ADS-B: {self.flight_source}",
                         flush=True,
                     )
                     if rms < 0.0003 and not self.active_source_id.startswith("file:"):
@@ -190,12 +219,10 @@ class TrackerEngine:
                     time.sleep(1.0)
                     continue
 
-                # 1. Compute spectrogram & thumbnail for Web waterfall
                 freqs, times, clean_spec = self.detector.compute_spectrogram(recent_audio)
                 if clean_spec.size > 0:
                     self._update_waterfall_thumbnail(clean_spec, freqs, times)
 
-                # 2. Run Doppler curve detection
                 sig = self.detector.detect_doppler_candidate(recent_audio)
 
                 with self._lock:
@@ -217,12 +244,10 @@ class TrackerEngine:
             time.sleep(1.5)
 
     def _update_waterfall_thumbnail(self, clean_spec: np.ndarray, freqs: np.ndarray, times: np.ndarray) -> None:
-        """Downsample 2D spectrogram to 32x64 uint8 base64 for fast HUD waterfall rendering."""
         try:
             target_shape = (32, 64)
             zoom_factors = (target_shape[0] / clean_spec.shape[0], target_shape[1] / clean_spec.shape[1])
             resampled = ndimage.zoom(clean_spec, zoom_factors, order=1)
-            # Normalize to 0-255
             max_val = max(1.0, float(np.percentile(resampled, 99)))
             u8 = np.clip(resampled / max_val * 255.0, 0, 255).astype(np.uint8)
             b64 = base64.b64encode(u8.tobytes()).decode("ascii")
@@ -235,7 +260,6 @@ class TrackerEngine:
             pass
 
     def _process_positive_evidence(self, sig: DopplerSignature, flights: List[AircraftState]) -> None:
-        """Correlate detected Doppler curve against live aircraft trajectories with DEM elevations."""
         v_min = max(25.0, sig.estimated_speed_mps - 35.0)
         v_max = sig.estimated_speed_mps + 35.0
 
@@ -274,14 +298,13 @@ class TrackerEngine:
             else:
                 self.heatmap = new_points
 
-            self.status_message = f"Flyover tracked ({sig.f0:.0f}Hz, {sig.estimated_speed_mps:.0f}m/s): {len(self.heatmap)} candidate zones"
+            self.status_message = f"Flyover tracked ({sig.f0:.0f}Hz, {sig.estimated_speed_mps:.0f}m/s): {len(self.heatmap)} candidate zones [{self.flight_source}]"
             self._update_convergence()
 
     def _process_negative_evidence(self, flights: List[AircraftState]) -> None:
-        """When no plane is heard, penalize candidate points directly under low-altitude flights."""
         with self._lock:
             if not self.heatmap:
-                self.status_message = f"Listening... ({len(flights)} active flights monitored globally)"
+                self.status_message = f"Listening... ({len(flights)} flights monitored via {self.flight_source})"
                 return
 
             surviving: List[HeatmapPoint] = []
@@ -347,7 +370,6 @@ class TrackerEngine:
 
     def get_state(self) -> dict:
         with self._lock:
-            # Downsample flight markers for map rendering (first 800 active flights)
             sampled_flights = [
                 [
                     round(f.latitude, 3),
@@ -364,6 +386,7 @@ class TrackerEngine:
                 "status": self.status_message,
                 "paused": self._paused,
                 "flight_count": len(self.active_flights),
+                "active_flight_source": self.flight_source,
                 "last_flight_poll": self.last_flight_poll,
                 "convergence": round(self.convergence_score, 3),
                 "active_source": self.active_source_id,

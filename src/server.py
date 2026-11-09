@@ -37,6 +37,13 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             devices = self.engine.get_devices() if self.engine else []
             self.wfile.write(json.dumps(devices).encode("utf-8"))
+        elif self.path == "/api/flight_sources":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            sources = self.engine.get_flight_sources() if self.engine else []
+            self.wfile.write(json.dumps(sources).encode("utf-8"))
         elif self.path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()
@@ -60,6 +67,23 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
                     return
             except Exception as e:
                 logger.error("Failed to set audio source: %s", e)
+
+            self.send_response(400)
+            self.end_headers()
+
+        elif self.path == "/api/set_flight_source":
+            try:
+                data = json.loads(body)
+                source_id = data.get("source")
+                if source_id and self.engine:
+                    self.engine.set_flight_source(source_id)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": True, "flight_source": source_id}).encode("utf-8"))
+                    return
+            except Exception as e:
+                logger.error("Failed to set flight source: %s", e)
 
             self.send_response(400)
             self.end_headers()

@@ -187,6 +187,18 @@
       </div>
     </div>
 
+    <div class="source-control" style="margin-top: 6px;">
+      <div class="source-label">
+        <span>ADS-B Flight Stream</span>
+        <span id="flightSourceStatus" style="color: #38bdf8;">Global</span>
+      </div>
+      <select id="flightSourceSelect" class="source-select" onchange="changeFlightSource(this.value)">
+        <option value="opensky">OpenSky Network (Authenticated OAuth2)</option>
+        <option value="flightradar24">Flightradar24 (Global Live Feed)</option>
+        <option value="adsb_fi">adsb.fi (Unfiltered Open Community ADS-B)</option>
+      </select>
+    </div>
+
     <!-- Live Audio Waterfall Spectrogram -->
     <div class="waterfall-container">
       <div class="waterfall-header">
@@ -239,6 +251,7 @@
     let markersLayer = L.layerGroup().addTo(map);
     let flightsLayer = L.layerGroup().addTo(map);
     let devicesLoaded = false;
+    let flightSourcesLoaded = false;
 
     // Canvas for live spectrogram waterfall
     const specCanvas = document.getElementById('spectrogramCanvas');
@@ -328,6 +341,38 @@
       }
     }
 
+    async function loadFlightSources() {
+      try {
+        const res = await fetch('/api/flight_sources');
+        if (!res.ok) return;
+        const sources = await res.json();
+        const select = document.getElementById('flightSourceSelect');
+        select.innerHTML = '';
+        sources.forEach(s => {
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          opt.innerText = s.name;
+          select.appendChild(opt);
+        });
+        flightSourcesLoaded = true;
+      } catch (err) {
+        console.warn('Could not load flight sources:', err);
+      }
+    }
+
+    async function changeFlightSource(sourceId) {
+      try {
+        await fetch('/api/set_flight_source', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source: sourceId })
+        });
+        pollState();
+      } catch (err) {
+        console.error('Failed to change flight source:', err);
+      }
+    }
+
     async function sendControl(action) {
       try {
         await fetch('/api/control', {
@@ -359,6 +404,13 @@
           const select = document.getElementById('deviceSelect');
           if (select.value !== data.active_source) {
             select.value = data.active_source;
+          }
+        }
+
+        if (flightSourcesLoaded && data.active_flight_source) {
+          const fSelect = document.getElementById('flightSourceSelect');
+          if (fSelect.value !== data.active_flight_source) {
+            fSelect.value = data.active_flight_source;
           }
         }
 
@@ -469,7 +521,7 @@
       }
     }
 
-    loadDevices().then(() => {
+    Promise.all([loadDevices(), loadFlightSources()]).then(() => {
       setInterval(pollState, 1500);
       pollState();
     });
