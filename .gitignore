@@ -1,0 +1,25 @@
+# Credentials & Secrets
+credentials.json
+*.key
+*.token
+
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Audio / Scratch Data
+*.raw
+*.wav
+*.mp3
+data/
+cache/
+logs/
+
+# IDE
+.idea/
+.vscode/
