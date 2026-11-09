@@ -105,6 +105,23 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
             self.send_response(400)
             self.end_headers()
 
+        elif self.path == "/api/set_sensitivity":
+            try:
+                data = json.loads(body)
+                level = data.get("level", "high").lower()
+                if self.engine:
+                    self.engine.set_sensitivity(level)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": True, "sensitivity": level, "min_snr_db": self.engine.detector.min_snr_db}).encode("utf-8"))
+                    return
+            except Exception as e:
+                logger.error("Failed to set sensitivity: %s", e)
+
+            self.send_response(400)
+            self.end_headers()
+
         elif self.path == "/api/control":
             try:
                 data = json.loads(body)

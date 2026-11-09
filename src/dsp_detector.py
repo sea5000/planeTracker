@@ -74,11 +74,37 @@ class DopplerDetector:
         nperseg: int = 4096,
         noverlap: int = 3072,
         freq_range: Tuple[float, float] = (70.0, 500.0),
+        min_snr_db: float = 1.0,        # Lowered from 3.0 to detect quiet / distant flights
+        min_delta_f: float = 6.0,       # Lowered from 15.0 to track high-altitude or low-angle planes
+        max_slope_cpa: float = -0.20,   # Lowered from -0.80 for shallower high-altitude transitions
+        min_corr: float = -0.60,        # Relaxed from -0.75 for noise-resilient quiet tone tracking
     ):
         self.sample_rate = sample_rate
         self.nperseg = nperseg
         self.noverlap = noverlap
         self.freq_range = freq_range
+        self.min_snr_db = min_snr_db
+        self.min_delta_f = min_delta_f
+        self.max_slope_cpa = max_slope_cpa
+        self.min_corr = min_corr
+
+    def set_sensitivity(self, preset: str = "high") -> None:
+        """Configure detection threshold preset for quiet or loud environments."""
+        if preset == "ultra":
+            self.min_snr_db = 0.6
+            self.min_delta_f = 5.0
+            self.max_slope_cpa = -0.15
+            self.min_corr = -0.55
+        elif preset == "normal":
+            self.min_snr_db = 2.2
+            self.min_delta_f = 10.0
+            self.max_slope_cpa = -0.50
+            self.min_corr = -0.70
+        else:  # "high" (default: optimized for quiet ambient flights)
+            self.min_snr_db = 1.0
+            self.min_delta_f = 6.0
+            self.max_slope_cpa = -0.20
+            self.min_corr = -0.60
 
     def compute_spectrogram(self, audio: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compute narrow-band power spectrogram with broadband car/traffic noise suppression."""
@@ -146,7 +172,7 @@ class DopplerDetector:
             sub_freqs = freqs[b_mask]
             sub_spec = smooth_spec[b_mask, :]
 
-            if np.max(sub_spec) < 3.0:
+            if np.max(sub_spec) < self.min_snr_db:
                 continue
 
             raw_peak_indices = np.argmax(sub_spec, axis=0)
@@ -177,7 +203,7 @@ class DopplerDetector:
                 chunk_f = median_f[i : i + win_frames]
                 chunk_snr = snrs[i : i + win_frames]
                 avg_snr = float(np.mean(chunk_snr))
-                if avg_snr < 3.0:
+                if avg_snr < self.min_snr_db:
                     continue
 
                 f_start = float(np.median(chunk_f[: max(2, win_frames // 4)]))
@@ -187,7 +213,7 @@ class DopplerDetector:
                 # Physical Doppler descent test:
                 # 1. Frequency must monotonically decrease across transition (negative correlation)
                 corr = np.corrcoef(np.arange(len(chunk_f)), chunk_f)[0, 1]
-                if corr > -0.75 or delta_f < 15.0:
+                if corr > self.min_corr or delta_f < self.min_delta_f:
                     continue
 
                 # 2. Local CPA inflection slope:
@@ -197,7 +223,7 @@ class DopplerDetector:
                 cpa_chunk = chunk_f[max(0, mid - half_cpa) : min(len(chunk_f), mid + half_cpa)]
                 slope_cpa = float(np.polyfit(np.arange(len(cpa_chunk)) * dt, cpa_chunk, 1)[0])
 
-                if slope_cpa > -0.8:
+                if slope_cpa > self.max_slope_cpa:
                     continue
 
                 f0 = float(chunk_f[mid])

@@ -302,6 +302,15 @@
         <button class="zoom-btn" id="zoomWide" onclick="setFreqZoom('wide')">Wide (70-1000 Hz)</button>
         <button class="zoom-btn" id="zoomBass" onclick="setFreqZoom('bass')">Bass (60-260 Hz)</button>
       </div>
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px; margin-bottom: 4px; font-size: 10px; color: #64748b; text-transform: uppercase; font-weight: 600;">
+        <span>Detection Sensitivity</span>
+        <span id="sensDbLabel" style="color: #38bdf8;">1.0 dB Threshold</span>
+      </div>
+      <div class="zoom-btn-group" style="margin-bottom: 6px;">
+        <button class="zoom-btn active" id="sensHigh" onclick="setSensitivity('high')">High (Quiet 1.0dB)</button>
+        <button class="zoom-btn" id="sensUltra" onclick="setSensitivity('ultra')">Ultra (Distant 0.6dB)</button>
+        <button class="zoom-btn" id="sensNormal" onclick="setSensitivity('normal')">Normal (2.2dB)</button>
+      </div>
       <canvas id="spectrogramCanvas" width="192" height="96"></canvas>
       <div class="waterfall-overlay" id="waterfallOverlay">Awaiting acoustic buffer...</div>
     </div>
@@ -554,13 +563,35 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode: mode })
         });
-        document.querySelectorAll('.zoom-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.zoom-btn').forEach(b => {
+          if (b.id.startsWith('zoom')) b.classList.remove('active');
+        });
         if (mode === 'wide') document.getElementById('zoomWide').classList.add('active');
         else if (mode === 'bass') document.getElementById('zoomBass').classList.add('active');
         else document.getElementById('zoomAviation').classList.add('active');
         pollState();
       } catch (err) {
         console.warn('Failed to set zoom mode:', err);
+      }
+    }
+
+    async function setSensitivity(level) {
+      try {
+        const res = await fetch('/api/set_sensitivity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ level: level })
+        });
+        const d = await res.json();
+        document.getElementById('sensHigh').classList.toggle('active', level === 'high');
+        document.getElementById('sensUltra').classList.toggle('active', level === 'ultra');
+        document.getElementById('sensNormal').classList.toggle('active', level === 'normal');
+        if (d.min_snr_db !== undefined) {
+          document.getElementById('sensDbLabel').innerText = `${d.min_snr_db.toFixed(1)} dB Threshold`;
+        }
+        pollState();
+      } catch (err) {
+        console.warn('Failed to set sensitivity:', err);
       }
     }
 
@@ -713,6 +744,22 @@
             zWide.classList.toggle('active', data.freq_zoom === 'wide');
             zBass.classList.toggle('active', data.freq_zoom === 'bass');
           }
+        }
+
+        // Sync sensitivity buttons
+        if (data.sensitivity) {
+          const sHigh = document.getElementById('sensHigh');
+          const sUltra = document.getElementById('sensUltra');
+          const sNormal = document.getElementById('sensNormal');
+          if (sHigh && sUltra && sNormal) {
+            sHigh.classList.toggle('active', data.sensitivity === 'high');
+            sUltra.classList.toggle('active', data.sensitivity === 'ultra');
+            sNormal.classList.toggle('active', data.sensitivity === 'normal');
+          }
+        }
+        if (data.min_snr_db !== undefined) {
+          const dbLabel = document.getElementById('sensDbLabel');
+          if (dbLabel) dbLabel.innerText = `${data.min_snr_db.toFixed(1)} dB Threshold`;
         }
 
         // Convergence bar

@@ -70,6 +70,7 @@ class TrackerEngine:
         self.waterfall_b64: str = ""
         self.waterfall_freq_range: Tuple[float, float] = self.detector.freq_range
         self.freq_zoom_mode: str = "aviation"
+        self.sensitivity_level: str = "high"
         self.curve_points: List[Tuple[float, float]] = []
 
         # Worker threads
@@ -192,6 +193,15 @@ class TrackerEngine:
         print(f"\n🔍 [Waterfall Zoom] Band set to {zoom_mode} ({self.detector.freq_range[0]:.0f} - {self.detector.freq_range[1]:.0f} Hz)\n", flush=True)
         return self.detector.freq_range
 
+    def set_sensitivity(self, level: str) -> str:
+        """Set acoustic detection sensitivity (ultra: 0.6dB, high: 1.0dB, normal: 2.2dB)."""
+        with self._lock:
+            self.sensitivity_level = level
+            self.detector.set_sensitivity(level)
+            self.status_message = f"Sensitivity: {level.upper()} (Threshold: {self.detector.min_snr_db:.1f} dB)"
+        print(f"\n🎛️  [Sensitivity] Switched detection sensitivity to: {level.upper()} ({self.detector.min_snr_db:.1f} dB min SNR)\n", flush=True)
+        return level
+
     def _flight_poll_loop(self) -> None:
         """Background loop refreshing global ADS-B aircraft positions."""
         while self._running:
@@ -297,12 +307,12 @@ class TrackerEngine:
             pass
 
     def _process_positive_evidence(self, sig: DopplerSignature, flights: List[AircraftState]) -> None:
-        v_min = max(25.0, sig.estimated_speed_mps - 35.0)
-        v_max = sig.estimated_speed_mps + 35.0
+        v_min = max(20.0, sig.estimated_speed_mps - 45.0)
+        v_max = sig.estimated_speed_mps + 45.0
 
         candidate_flights = [
             f for f in flights
-            if f.velocity_mps and v_min <= f.velocity_mps <= v_max and f.altitude_m < 12000.0
+            if f.velocity_mps and v_min <= f.velocity_mps <= v_max and f.altitude_m < 13500.0
         ]
 
         new_points: List[HeatmapPoint] = []
@@ -450,6 +460,8 @@ class TrackerEngine:
                     "total": self.opensky.rate_limit_total,
                 },
                 "freq_zoom": self.freq_zoom_mode,
+                "sensitivity": self.sensitivity_level,
+                "min_snr_db": round(self.detector.min_snr_db, 1),
                 "waterfall": {
                     "b64": self.waterfall_b64,
                     "f_min": round(self.waterfall_freq_range[0], 1),
