@@ -68,7 +68,8 @@ class TrackerEngine:
 
         # Spectrogram thumbnail for UI waterfall
         self.waterfall_b64: str = ""
-        self.waterfall_freq_range: Tuple[float, float] = (70.0, 1200.0)
+        self.waterfall_freq_range: Tuple[float, float] = self.detector.freq_range
+        self.freq_zoom_mode: str = "aviation"
         self.curve_points: List[Tuple[float, float]] = []
 
         # Worker threads
@@ -175,6 +176,21 @@ class TrackerEngine:
             self.curve_points = []
         self.audio.switch_source(source_id)
         print(f"\n🔄 [Audio Ingest] Switched input source to: {source_id}\n", flush=True)
+
+    def set_freq_zoom(self, zoom_mode: str) -> Tuple[float, float]:
+        """Adjust waterfall frequency zoom band (aviation: 70-500Hz, wide: 70-1000Hz, bass: 60-260Hz)."""
+        with self._lock:
+            self.freq_zoom_mode = zoom_mode
+            if zoom_mode == "wide":
+                self.detector.freq_range = (70.0, 1000.0)
+            elif zoom_mode == "bass":
+                self.detector.freq_range = (60.0, 260.0)
+            else:  # "aviation" (default)
+                self.detector.freq_range = (70.0, 500.0)
+            self.waterfall_freq_range = self.detector.freq_range
+            self.current_signature = None
+        print(f"\n🔍 [Waterfall Zoom] Band set to {zoom_mode} ({self.detector.freq_range[0]:.0f} - {self.detector.freq_range[1]:.0f} Hz)\n", flush=True)
+        return self.detector.freq_range
 
     def _flight_poll_loop(self) -> None:
         """Background loop refreshing global ADS-B aircraft positions."""
@@ -420,6 +436,7 @@ class TrackerEngine:
                     "remaining": self.opensky.rate_limit_remaining,
                     "total": self.opensky.rate_limit_total,
                 },
+                "freq_zoom": self.freq_zoom_mode,
                 "waterfall": {
                     "b64": self.waterfall_b64,
                     "f_min": round(self.waterfall_freq_range[0], 1),
@@ -434,6 +451,10 @@ class TrackerEngine:
                         "slope": round(self.current_signature.slope_cpa, 2),
                         "confidence": round(self.current_signature.confidence, 2),
                         "slant_m": round(self.current_signature.estimated_slant_m, 0),
+                        "curve": [
+                            [round(t, 2), round(f, 1)]
+                            for t, f in (self.current_signature.curve_points or [])
+                        ],
                     }
                     if self.current_signature
                     else None

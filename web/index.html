@@ -106,6 +106,31 @@
       position: relative;
     }
     .waterfall-header { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; color: #64748b; margin-bottom: 4px; text-transform: uppercase; }
+    .zoom-btn-group {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .zoom-btn {
+      flex: 1;
+      padding: 3px 2px;
+      font-size: 9.5px;
+      font-weight: 600;
+      background: #0f172a;
+      color: #94a3b8;
+      border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 4px;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s ease;
+    }
+    .zoom-btn:hover { color: #e2e8f0; border-color: rgba(255,255,255,0.15); }
+    .zoom-btn.active {
+      background: #0284c7;
+      color: #ffffff;
+      border-color: #38bdf8;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.3);
+    }
     #spectrogramCanvas {
       width: 100%;
       height: 120px;
@@ -269,8 +294,13 @@
     <!-- Live Audio Waterfall Spectrogram -->
     <div class="waterfall-container">
       <div class="waterfall-header">
-        <span>High-Res Waterfall (45s Window)</span>
-        <span id="freqRangeLabel">70 Hz - 1.2 kHz</span>
+        <span>Acoustic Waterfall</span>
+        <span id="freqRangeLabel">70 Hz - 500 Hz</span>
+      </div>
+      <div class="zoom-btn-group">
+        <button class="zoom-btn active" id="zoomAviation" onclick="setFreqZoom('aviation')">Aviation (70-500 Hz)</button>
+        <button class="zoom-btn" id="zoomWide" onclick="setFreqZoom('wide')">Wide (70-1000 Hz)</button>
+        <button class="zoom-btn" id="zoomBass" onclick="setFreqZoom('bass')">Bass (60-260 Hz)</button>
       </div>
       <canvas id="spectrogramCanvas" width="192" height="96"></canvas>
       <div class="waterfall-overlay" id="waterfallOverlay">Awaiting acoustic buffer...</div>
@@ -437,7 +467,7 @@
       }
     }
 
-    function renderWaterfall(b64, signature) {
+    function renderWaterfall(b64, signature, fMin, fMax) {
       if (!b64) return;
       try {
         const raw = atob(b64);
@@ -459,17 +489,78 @@
         }
         specCtx.putImageData(imgData, 0, 0);
 
-        // Highlight detected Doppler curve if present
+        // Highlight and overlay detected Doppler curve on top of waterfall
         const overlay = document.getElementById('waterfallOverlay');
-        if (signature) {
+        if (signature && signature.curve && signature.curve.length > 1 && fMax > fMin) {
+          specCtx.save();
+          specCtx.beginPath();
+          let started = false;
+          for (const pt of signature.curve) {
+            const t = pt[0];
+            const f = pt[1];
+            const x = Math.max(0, Math.min(w, (t / 45.0) * w));
+            const y = Math.max(0, Math.min(h, (1.0 - (f - fMin) / (fMax - fMin)) * h));
+            if (!started) {
+              specCtx.moveTo(x, y);
+              started = true;
+            } else {
+              specCtx.lineTo(x, y);
+            }
+          }
+          specCtx.strokeStyle = '#f43f5e';
+          specCtx.lineWidth = 2.5;
+          specCtx.shadowColor = '#fb7185';
+          specCtx.shadowBlur = 6;
+          specCtx.stroke();
+
+          // Mark CPA Inflection Point
+          const cpaX = Math.max(0, Math.min(w, (signature.t_cpa / 45.0) * w));
+          const cpaY = Math.max(0, Math.min(h, (1.0 - (signature.f0 - fMin) / (fMax - fMin)) * h));
+          specCtx.beginPath();
+          specCtx.arc(cpaX, cpaY, 3.5, 0, 2 * Math.PI);
+          specCtx.fillStyle = '#ffffff';
+          specCtx.shadowColor = '#f43f5e';
+          specCtx.shadowBlur = 8;
+          specCtx.fill();
+          specCtx.lineWidth = 1.5;
+          specCtx.strokeStyle = '#f43f5e';
+          specCtx.stroke();
+
+          // Label CPA frequency
+          specCtx.fillStyle = '#fecdd3';
+          specCtx.font = 'bold 9px sans-serif';
+          specCtx.shadowColor = '#000000';
+          specCtx.shadowBlur = 3;
+          const labelX = Math.min(w - 36, Math.max(4, cpaX + 5));
+          const labelY = Math.max(10, Math.min(h - 4, cpaY + 3));
+          specCtx.fillText(`${Math.round(signature.f0)}Hz`, labelX, labelY);
+          specCtx.restore();
+
           overlay.innerText = `🎯 TRACKING CURVE: f0=${signature.f0}Hz | v=${signature.v_est}m/s | Slant=${signature.slant_m}m`;
-          overlay.style.color = '#ef4444';
+          overlay.style.color = '#f43f5e';
         } else {
           overlay.innerText = 'High-Resolution Acoustic Spectrum';
           overlay.style.color = '#64748b';
         }
       } catch (err) {
         console.warn('Waterfall error:', err);
+      }
+    }
+
+    async function setFreqZoom(mode) {
+      try {
+        await fetch('/api/set_freq_zoom', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: mode })
+        });
+        document.querySelectorAll('.zoom-btn').forEach(b => b.classList.remove('active'));
+        if (mode === 'wide') document.getElementById('zoomWide').classList.add('active');
+        else if (mode === 'bass') document.getElementById('zoomBass').classList.add('active');
+        else document.getElementById('zoomAviation').classList.add('active');
+        pollState();
+      } catch (err) {
+        console.warn('Failed to set zoom mode:', err);
       }
     }
 
@@ -608,8 +699,20 @@
 
         // Render Waterfall Spectrogram
         if (data.waterfall) {
-          renderWaterfall(data.waterfall.b64, data.signature);
+          renderWaterfall(data.waterfall.b64, data.signature, data.waterfall.f_min, data.waterfall.f_max);
           document.getElementById('freqRangeLabel').innerText = `${data.waterfall.f_min} Hz - ${data.waterfall.f_max} Hz`;
+        }
+
+        // Sync zoom buttons with server state if changed elsewhere
+        if (data.freq_zoom) {
+          const zAviation = document.getElementById('zoomAviation');
+          const zWide = document.getElementById('zoomWide');
+          const zBass = document.getElementById('zoomBass');
+          if (zAviation && zWide && zBass) {
+            zAviation.classList.toggle('active', data.freq_zoom === 'aviation');
+            zWide.classList.toggle('active', data.freq_zoom === 'wide');
+            zBass.classList.toggle('active', data.freq_zoom === 'bass');
+          }
         }
 
         // Convergence bar

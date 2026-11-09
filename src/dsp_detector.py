@@ -18,13 +18,14 @@ SPEED_OF_SOUND = 343.0  # m/s in standard air
 @dataclass
 class DopplerSignature:
     """Estimated parameters of a detected Doppler curve in ambient audio."""
-    f0: float                   # Fundamental center/inflection frequency (Hz)
-    t_cpa_rel: float            # Inflection time relative to audio buffer start (seconds)
-    delta_f: float              # Total frequency drop across the transition (Hz)
-    slope_cpa: float            # Steepness df/dt at inflection (Hz/s)
-    estimated_speed_mps: float  # Estimated speed v ~ c * delta_f / (2 * f0)
-    estimated_slant_m: float    # Estimated slant distance d ~ f0 * v^2 / (c * |df/dt|)
-    confidence: float           # Detection confidence score [0.0 - 1.0]
+    f0: float                                       # Fundamental center/inflection frequency (Hz)
+    t_cpa_rel: float                                # Inflection time relative to audio buffer start (seconds)
+    delta_f: float                                  # Total frequency drop across the transition (Hz)
+    slope_cpa: float                                # Steepness df/dt at inflection (Hz/s)
+    estimated_speed_mps: float                      # Estimated speed v ~ c * delta_f / (2 * f0)
+    estimated_slant_m: float                        # Estimated slant distance d ~ f0 * v^2 / (c * |df/dt|)
+    confidence: float                               # Detection confidence score [0.0 - 1.0]
+    curve_points: Optional[List[Tuple[float, float]]] = None  # (t_rel, f_hz) points along detected Doppler curve
 
 
 def generate_synthetic_doppler(
@@ -72,7 +73,7 @@ class DopplerDetector:
         sample_rate: int = 16000,
         nperseg: int = 4096,
         noverlap: int = 3072,
-        freq_range: Tuple[float, float] = (70.0, 1200.0),
+        freq_range: Tuple[float, float] = (70.0, 500.0),
     ):
         self.sample_rate = sample_rate
         self.nperseg = nperseg
@@ -111,25 +112,33 @@ class DopplerDetector:
         return freqs_band, times, clean_spec
 
     def detect_doppler_candidate(self, audio: np.ndarray) -> Optional[DopplerSignature]:
-        """Detect dominant sigmoidal Doppler trajectory across candidate acoustic bands."""
+        """Detect dominant sigmoidal Doppler trajectory with sub-bin precision and monotonicity verification."""
         freqs, times, clean_spec = self.compute_spectrogram(audio)
         if len(times) < 40 or len(freqs) < 20:
             return None
 
-        smooth_spec = ndimage.uniform_filter1d(clean_spec, size=5, axis=1)
+        smooth_spec = signal.medfilt2d(clean_spec, [3, 3])
+        dt = float(np.mean(np.diff(times)))
+        df = freqs[1] - freqs[0]
 
-        # Scan candidate sub-bands:
-        # Band 1: 80 - 350 Hz (general aviation propeller fundamentals)
-        # Band 2: 250 - 650 Hz (engine harmonics, turboprops)
-        # Band 3: 500 - 1200 Hz (whine / jet fan tones)
-        sub_bands = [(80.0, 350.0), (250.0, 650.0), (500.0, 1100.0)]
+        # Scan targeted acoustic sub-bands:
+        # Band 1: 75 - 220 Hz (piston & turboprop propeller fundamental blade passage rate)
+        # Band 2: 180 - 360 Hz (engine harmonics / twin engine / commuter aircraft)
+        # Band 3: 320 - 500 Hz (high order blade harmonics & turbine tones)
+        sub_bands = [
+            ("prop_fundamental", 75.0, 220.0),
+            ("harmonic_mid", 180.0, 360.0),
+            ("harmonic_high", 320.0, min(500.0, self.freq_range[1])),
+        ]
+        if self.freq_range[1] > 520.0:
+            sub_bands.append(("high_band", 500.0, min(1000.0, self.freq_range[1])))
+
         best_candidate: Optional[DopplerSignature] = None
         highest_score = 0.0
 
-        dt = float(np.mean(np.diff(times)))
-        win_frames = int(12.0 / dt)  # 12-second rolling analysis window
+        win_frames = int(14.0 / dt)  # 14-second analysis window
 
-        for b_low, b_high in sub_bands:
+        for name, b_low, b_high in sub_bands:
             b_mask = (freqs >= b_low) & (freqs <= b_high)
             if not np.any(b_mask):
                 continue
@@ -140,55 +149,97 @@ class DopplerDetector:
             if np.max(sub_spec) < 3.0:
                 continue
 
-            peak_indices = np.argmax(sub_spec, axis=0)
-            peak_f = sub_freqs[peak_indices]
+            raw_peak_indices = np.argmax(sub_spec, axis=0)
             snrs = np.max(sub_spec, axis=0)
 
-            # 3-second median filter to reject momentary frame jumps
-            kernel_3s = int(3.0 / dt) | 1
-            if len(peak_f) <= kernel_3s:
-                continue
-            median_f = signal.medfilt(peak_f, kernel_size=kernel_3s)
+            # Sub-bin parabolic peak interpolation to eliminate discrete FFT bin quantization
+            interp_f = []
+            for col, p_idx in enumerate(raw_peak_indices):
+                if 0 < p_idx < len(sub_freqs) - 1:
+                    alpha = sub_spec[p_idx - 1, col]
+                    beta = sub_spec[p_idx, col]
+                    gamma = sub_spec[p_idx + 1, col]
+                    denom = alpha - 2.0 * beta + gamma
+                    delta = 0.5 * (alpha - gamma) / denom if denom != 0 else 0.0
+                    interp_f.append(sub_freqs[p_idx] + np.clip(delta, -0.5, 0.5) * df)
+                else:
+                    interp_f.append(sub_freqs[p_idx])
 
-            if len(median_f) <= win_frames:
+            interp_f_arr = np.array(interp_f)
+
+            # Temporal median filter to reject short transient pops/clicks
+            kernel_med = int(2.5 / dt) | 1
+            if len(interp_f_arr) <= kernel_med or len(interp_f_arr) <= win_frames:
                 continue
+            median_f = signal.medfilt(interp_f_arr, kernel_size=kernel_med)
 
             for i in range(0, len(median_f) - win_frames, 2):
                 chunk_f = median_f[i : i + win_frames]
                 chunk_snr = snrs[i : i + win_frames]
+                avg_snr = float(np.mean(chunk_snr))
+                if avg_snr < 3.0:
+                    continue
 
                 f_start = float(np.median(chunk_f[: max(2, win_frames // 4)]))
                 f_end = float(np.median(chunk_f[min(len(chunk_f) - 2, 3 * win_frames // 4) :]))
                 delta_f = f_start - f_end
-                slope = (f_end - f_start) / 12.0
-                avg_snr = float(np.mean(chunk_snr))
 
-                # Legitimate aircraft Doppler properties:
-                # - Frequency drops by 10 to 180 Hz over 12 seconds
-                # - Slope is between -12 Hz/s and -0.8 Hz/s
-                # - Average SNR is positive and significant
-                if 10.0 <= delta_f <= 180.0 and -12.0 <= slope <= -0.8 and avg_snr >= 3.0:
-                    score = delta_f * avg_snr
+                # Physical Doppler descent test:
+                # 1. Frequency must monotonically decrease across transition (negative correlation)
+                corr = np.corrcoef(np.arange(len(chunk_f)), chunk_f)[0, 1]
+                if corr > -0.75 or delta_f < 15.0:
+                    continue
+
+                # 2. Local CPA inflection slope:
+                # Compute derivative at central inflection region (+/- 2 seconds around midpoint)
+                mid = win_frames // 2
+                half_cpa = max(2, int(2.0 / dt))
+                cpa_chunk = chunk_f[max(0, mid - half_cpa) : min(len(chunk_f), mid + half_cpa)]
+                slope_cpa = float(np.polyfit(np.arange(len(cpa_chunk)) * dt, cpa_chunk, 1)[0])
+
+                if slope_cpa > -0.8:
+                    continue
+
+                f0 = float(chunk_f[mid])
+                t_cpa = float(times[i + mid])
+
+                # 3. Closed-form Doppler parameter estimation:
+                # K = delta_f / (2 * |df/dt|_cpa) relates observed window delta_f to CPA inflection slope.
+                # If window is shorter than the full asymptotic transition, analytically correct for tails.
+                dt_half = 7.0
+                K = delta_f / (2.0 * abs(slope_cpa))
+                ratio = (dt_half / K) ** 2 - 1.0
+                if ratio > 0.05:
+                    tau = dt_half / np.sqrt(ratio)
+                    v_est = (SPEED_OF_SOUND * abs(slope_cpa) * tau) / f0
+                    d_slant_est = v_est * tau
+                else:
+                    v_est = (SPEED_OF_SOUND * delta_f) / (2.0 * f0)
+                    d_slant_est = (f0 * (v_est ** 2)) / (SPEED_OF_SOUND * abs(slope_cpa))
+
+                # Physically sensible aircraft flight envelopes (25 - 280 m/s, slant 50 - 15000 m)
+                if 25.0 <= v_est <= 280.0 and 50.0 <= d_slant_est <= 15000.0:
+                    score = delta_f * avg_snr * abs(corr)
                     if score > highest_score:
                         highest_score = score
-                        mid_idx = i + win_frames // 2
-                        f0 = float(chunk_f[win_frames // 2])
-                        t_cpa = float(times[mid_idx])
+                        conf = min(1.0, (delta_f / 30.0) * min(1.0, abs(slope_cpa) / 2.0) * abs(corr))
 
-                        v_est = (SPEED_OF_SOUND * delta_f) / (2.0 * f0)
-                        d_slant_est = (f0 * (v_est ** 2)) / (SPEED_OF_SOUND * abs(slope))
+                        # Generate theoretical Doppler S-curve points over the flyover window
+                        t_curve = np.linspace(max(0.0, t_cpa - 12.0), min(float(times[-1]), t_cpa + 12.0), 40)
+                        dt_curve = t_curve - t_cpa
+                        v_r = -(v_est ** 2 * dt_curve) / np.sqrt((v_est * dt_curve) ** 2 + d_slant_est ** 2)
+                        f_curve = f0 * (SPEED_OF_SOUND / (SPEED_OF_SOUND - v_r))
+                        curve_points = [(float(t), float(f)) for t, f in zip(t_curve, f_curve)]
 
-                        # Physically sensible aircraft flight envelopes (30 - 280 m/s)
-                        if 25.0 <= v_est <= 300.0 and 80.0 <= d_slant_est <= 15000.0:
-                            conf = min(1.0, (delta_f / 25.0) * min(1.0, abs(slope) / 1.5))
-                            best_candidate = DopplerSignature(
-                                f0=f0,
-                                t_cpa_rel=t_cpa,
-                                delta_f=delta_f,
-                                slope_cpa=slope,
-                                estimated_speed_mps=v_est,
-                                estimated_slant_m=d_slant_est,
-                                confidence=conf,
-                            )
+                        best_candidate = DopplerSignature(
+                            f0=f0,
+                            t_cpa_rel=t_cpa,
+                            delta_f=delta_f,
+                            slope_cpa=slope_cpa,
+                            estimated_speed_mps=v_est,
+                            estimated_slant_m=d_slant_est,
+                            confidence=conf,
+                            curve_points=curve_points,
+                        )
 
         return best_candidate

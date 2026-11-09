@@ -88,6 +88,23 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
             self.send_response(400)
             self.end_headers()
 
+        elif self.path == "/api/set_freq_zoom":
+            try:
+                data = json.loads(body)
+                mode = data.get("mode", "aviation").lower()
+                if self.engine:
+                    f_range = self.engine.set_freq_zoom(mode)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": True, "mode": mode, "freq_range": f_range}).encode("utf-8"))
+                    return
+            except Exception as e:
+                logger.error("Failed to set frequency zoom: %s", e)
+
+            self.send_response(400)
+            self.end_headers()
+
         elif self.path == "/api/control":
             try:
                 data = json.loads(body)
