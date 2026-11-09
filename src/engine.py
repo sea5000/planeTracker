@@ -113,11 +113,31 @@ class TrackerEngine:
         ]
 
     def set_flight_source(self, source_id: str) -> None:
-        """Switch active ADS-B flight data source."""
+        """Switch active ADS-B flight data source and immediately refresh flights."""
         with self._lock:
             self.flight_source = source_id
             self.status_message = f"Switching flight feed to {source_id}..."
         print(f"\n📡 [Flight Feed] Switched ADS-B source to: {source_id}\n", flush=True)
+
+        # Trigger immediate background fetch
+        def _fetch_now():
+            try:
+                states: List[AircraftState] = []
+                if source_id == "flightradar24":
+                    states = self.fr_provider.fetch_states()
+                elif source_id == "adsb_fi":
+                    states = self.adsb_provider.fetch_states()
+                else:
+                    states = self.opensky.fetch_states()
+
+                with self._lock:
+                    self.active_flights = states
+                    self.last_flight_poll = time.time()
+                    self.status_message = f"Active feed: {source_id} ({len(states)} flights)"
+            except Exception as e:
+                logger.warning("Immediate flight fetch failed: %s", e)
+
+        threading.Thread(target=_fetch_now, daemon=True).start()
 
     def pause(self) -> None:
         """Pause audio analysis and continuous heatmap updates."""
