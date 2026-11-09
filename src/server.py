@@ -44,9 +44,10 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
             super().do_GET()
 
     def do_POST(self) -> None:
+        content_length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
+
         if self.path == "/api/set_device":
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length).decode("utf-8")
             try:
                 data = json.loads(body)
                 source_id = data.get("device")
@@ -59,6 +60,29 @@ class TrackerRequestHandler(SimpleHTTPRequestHandler):
                     return
             except Exception as e:
                 logger.error("Failed to set audio source: %s", e)
+
+            self.send_response(400)
+            self.end_headers()
+
+        elif self.path == "/api/control":
+            try:
+                data = json.loads(body)
+                action = data.get("action", "").lower()
+                if self.engine:
+                    if action in ("play", "scan", "resume"):
+                        self.engine.resume()
+                    elif action == "pause":
+                        self.engine.pause()
+                    elif action == "reset":
+                        self.engine.reset()
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": True, "action": action, "paused": self.engine._paused}).encode("utf-8"))
+                    return
+            except Exception as e:
+                logger.error("Failed to execute control action: %s", e)
 
             self.send_response(400)
             self.end_headers()

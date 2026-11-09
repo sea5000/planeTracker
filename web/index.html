@@ -60,6 +60,42 @@
     .vu-meter-bg { width: 100%; height: 6px; background: #0f172a; border-radius: 3px; margin-top: 6px; overflow: hidden; border: 1px solid rgba(255,255,255,0.05); }
     .vu-meter-fill { height: 100%; width: 0%; background: #22c55e; transition: width 0.1s linear, background 0.2s ease; }
 
+    /* Control Buttons */
+    .btn-group {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .ctrl-btn {
+      flex: 1;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.1);
+      background: #1e293b;
+      color: #94a3b8;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      transition: all 0.2s ease;
+      outline: none;
+    }
+    .ctrl-btn:hover { background: #334155; color: #f8fafc; }
+    .ctrl-btn.active {
+      background: rgba(56, 189, 248, 0.2);
+      color: #38bdf8;
+      border-color: #38bdf8;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.3);
+    }
+    .ctrl-btn.btn-reset:hover {
+      background: rgba(239, 68, 68, 0.2);
+      color: #f87171;
+      border-color: #ef4444;
+    }
+
     /* Waterfall Spectrogram Display */
     .waterfall-container {
       margin: 12px 0;
@@ -142,6 +178,12 @@
       </select>
       <div class="vu-meter-bg">
         <div class="vu-meter-fill" id="vuMeter"></div>
+      </div>
+
+      <div class="btn-group">
+        <button id="btnScan" class="ctrl-btn active" onclick="sendControl('scan')">▶ Scan</button>
+        <button id="btnPause" class="ctrl-btn" onclick="sendControl('pause')">⏸ Pause</button>
+        <button id="btnReset" class="ctrl-btn btn-reset" onclick="sendControl('reset')">↺ Reset</button>
       </div>
     </div>
 
@@ -286,6 +328,26 @@
       }
     }
 
+    async function sendControl(action) {
+      try {
+        await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: action })
+        });
+        if (action === 'scan') {
+          document.getElementById('btnScan').classList.add('active');
+          document.getElementById('btnPause').classList.remove('active');
+        } else if (action === 'pause') {
+          document.getElementById('btnPause').classList.add('active');
+          document.getElementById('btnScan').classList.remove('active');
+        }
+        pollState();
+      } catch (err) {
+        console.error('Failed to send control action:', err);
+      }
+    }
+
     async function pollState() {
       try {
         const res = await fetch('/api/state');
@@ -304,6 +366,15 @@
         document.getElementById('statusMsg').innerText = data.status || 'Active';
         document.getElementById('flightCount').innerText = data.flight_count ? data.flight_count.toLocaleString() : '0';
         document.getElementById('candidateCount').innerText = data.heatmap ? data.heatmap.length : '0';
+
+        // Update button states
+        if (data.paused) {
+          document.getElementById('btnPause').classList.add('active');
+          document.getElementById('btnScan').classList.remove('active');
+        } else {
+          document.getElementById('btnScan').classList.add('active');
+          document.getElementById('btnPause').classList.remove('active');
+        }
 
         // Update OpenSky API Quota
         if (data.opensky_limit) {

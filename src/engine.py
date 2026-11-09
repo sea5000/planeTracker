@@ -48,6 +48,7 @@ class TrackerEngine:
         self.poll_interval_sec = poll_interval_sec
 
         self._running = False
+        self._paused = False
         self._lock = threading.Lock()
 
         # Engine state
@@ -97,6 +98,35 @@ class TrackerEngine:
         """Return available audio capture sources and test clips."""
         return AudioCaptureStream.list_devices()
 
+    def pause(self) -> None:
+        """Pause audio analysis and continuous heatmap updates."""
+        with self._lock:
+            self._paused = True
+            self.status_message = "Paused. Analysis frozen."
+        print("\n⏸️  [Control] Engine paused.\n", flush=True)
+
+    def resume(self) -> None:
+        """Resume audio analysis and continuous scanning."""
+        with self._lock:
+            self._paused = False
+            self.status_message = "Scanning active..."
+        print("\n▶️  [Control] Engine resumed scanning.\n", flush=True)
+
+    def reset(self) -> None:
+        """Reset accumulated candidate heatmap, convergence, and clear audio history."""
+        with self._lock:
+            self.heatmap = []
+            self.convergence_score = 0.0
+            self.current_signature = None
+            self.curve_points = []
+            self.status_message = "State reset. Starting fresh scan..."
+        # Reset audio buffer
+        self.audio.buffer = self.audio.buffer.__class__(self.audio.buffer.capacity)
+        # If currently playing an audio file, reload it
+        if self.active_source_id.startswith("file:"):
+            self.audio.switch_source(self.active_source_id)
+        print("\n🔄 [Control] Heatmap & state reset to zero.\n", flush=True)
+
     def set_audio_source(self, source_id: str) -> None:
         """Switch audio input source dynamically from Web UI."""
         with self._lock:
@@ -133,6 +163,10 @@ class TrackerEngine:
         time.sleep(2.0)
         while self._running:
             try:
+                if self._paused:
+                    time.sleep(0.5)
+                    continue
+
                 recent_audio = self.audio.get_latest(45.0)
                 rms = self.audio.current_rms
                 peak = self.audio.current_peak
@@ -328,6 +362,7 @@ class TrackerEngine:
 
             return {
                 "status": self.status_message,
+                "paused": self._paused,
                 "flight_count": len(self.active_flights),
                 "last_flight_poll": self.last_flight_poll,
                 "convergence": round(self.convergence_score, 3),
