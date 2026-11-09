@@ -108,11 +108,11 @@
     .waterfall-header { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; color: #64748b; margin-bottom: 4px; text-transform: uppercase; }
     #spectrogramCanvas {
       width: 100%;
-      height: 100px;
+      height: 120px;
       background: #000;
       display: block;
       border-radius: 4px;
-      image-rendering: pixelated;
+      image-rendering: auto;
     }
     .waterfall-overlay {
       position: absolute;
@@ -124,6 +124,73 @@
       font-weight: 600;
       text-shadow: 0 1px 3px rgba(0,0,0,0.9);
     }
+
+    /* Flight Explorer Panel */
+    .flight-explorer {
+      margin-top: 10px;
+      background: rgba(0, 0, 0, 0.3);
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.08);
+      padding: 8px;
+    }
+    .explorer-header {
+      font-size: 11px;
+      font-weight: 600;
+      color: #94a3b8;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .filter-input {
+      width: 100%;
+      background: #0f172a;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 5px;
+      padding: 5px 8px;
+      color: #e2e8f0;
+      font-size: 11px;
+      outline: none;
+      margin-bottom: 6px;
+    }
+    .filter-input:focus { border-color: #38bdf8; }
+    .alt-filter-group {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .alt-btn {
+      flex: 1;
+      padding: 3px 4px;
+      font-size: 10px;
+      background: #1e293b;
+      color: #94a3b8;
+      border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 4px;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s ease;
+    }
+    .alt-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; }
+    .flight-list {
+      max-height: 130px;
+      overflow-y: auto;
+      border-radius: 4px;
+      background: #0b0f19;
+      border: 1px solid rgba(255,255,255,0.04);
+    }
+    .flight-item {
+      padding: 4px 8px;
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+      font-size: 11px;
+      display: flex;
+      justify-content: space-between;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .flight-item:hover { background: rgba(56, 189, 248, 0.12); color: #38bdf8; }
+    .flight-callsign { font-weight: 700; color: #e2e8f0; }
+    .flight-meta { font-size: 10px; color: #64748b; }
 
     .hud .status-text { font-size: 12px; color: #cbd5e1; margin-bottom: 12px; min-height: 28px; line-height: 1.4; }
     
@@ -202,14 +269,32 @@
     <!-- Live Audio Waterfall Spectrogram -->
     <div class="waterfall-container">
       <div class="waterfall-header">
-        <span>Live Spectrogram (40s Window)</span>
+        <span>High-Res Waterfall (45s Window)</span>
         <span id="freqRangeLabel">70 Hz - 1.2 kHz</span>
       </div>
-      <canvas id="spectrogramCanvas" width="64" height="32"></canvas>
+      <canvas id="spectrogramCanvas" width="192" height="96"></canvas>
       <div class="waterfall-overlay" id="waterfallOverlay">Awaiting acoustic buffer...</div>
     </div>
 
-    <div class="status-text" id="statusMsg">Connecting to local engine...</div>
+    <!-- Active Flights Explorer & Filter -->
+    <div class="flight-explorer">
+      <div class="explorer-header">
+        <span>Live Aircraft Explorer</span>
+        <span id="filteredCount">0 shown</span>
+      </div>
+      <input type="text" id="flightSearch" class="filter-input" placeholder="🔍 Search callsign, model, country..." oninput="updateFlightFilter()">
+      <div class="alt-filter-group">
+        <button class="alt-btn active" onclick="setAltFilter('all', this)">All</button>
+        <button class="alt-btn" onclick="setAltFilter('low', this)">Low &lt;3km</button>
+        <button class="alt-btn" onclick="setAltFilter('mid', this)">3-8km</button>
+        <button class="alt-btn" onclick="setAltFilter('high', this)">High &gt;8km</button>
+      </div>
+      <div class="flight-list" id="flightList">
+        <div style="padding: 10px; text-align: center; color: #64748b; font-size: 11px;">Loading flights...</div>
+      </div>
+    </div>
+
+    <div class="status-text" id="statusMsg" style="margin-top: 10px;">Connecting to local engine...</div>
 
     <div class="metric">
       <span class="metric-label">Monitored Flights (Live ADS-B)</span>
@@ -257,6 +342,82 @@
     const specCanvas = document.getElementById('spectrogramCanvas');
     const specCtx = specCanvas.getContext('2d');
 
+    let rawFlights = [];
+    let currentAltFilter = 'all';
+    let focusedMarker = null;
+
+    function setAltFilter(filterType, btn) {
+      currentAltFilter = filterType;
+      document.querySelectorAll('.alt-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      updateFlightFilter();
+    }
+
+    function focusFlight(lat, lon, callsign, alt, vel, model) {
+      map.flyTo([lat, lon], 8, { duration: 1.2 });
+      if (focusedMarker) map.removeLayer(focusedMarker);
+      focusedMarker = L.circleMarker([lat, lon], {
+        radius: 12,
+        fillColor: '#38bdf8',
+        color: '#ffffff',
+        weight: 3,
+        opacity: 1,
+        fillOpacity: 0.8
+      }).addTo(map).bindPopup(`<b>${callsign}</b> (${model})<br>Altitude: ${alt}m | Speed: ${vel}m/s`).openPopup();
+    }
+
+    function updateFlightFilter() {
+      const q = (document.getElementById('flightSearch').value || '').trim().toLowerCase();
+      const filtered = rawFlights.filter(f => {
+        const [lat, lon, track, callsign, alt, vel, model] = f;
+        // Altitude filter
+        if (currentAltFilter === 'low' && alt >= 3000) return false;
+        if (currentAltFilter === 'mid' && (alt < 3000 || alt > 8000)) return false;
+        if (currentAltFilter === 'high' && alt <= 8000) return false;
+
+        // Query filter
+        if (q) {
+          const matchCallsign = (callsign || '').toLowerCase().includes(q);
+          const matchModel = (model || '').toLowerCase().includes(q);
+          return matchCallsign || matchModel;
+        }
+        return true;
+      });
+
+      document.getElementById('filteredCount').innerText = `${filtered.length} shown`;
+
+      // Render HUD flight list (first 50 items)
+      const listEl = document.getElementById('flightList');
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<div style="padding: 10px; text-align: center; color: #64748b; font-size: 11px;">No flights match filter</div>';
+      } else {
+        listEl.innerHTML = filtered.slice(0, 50).map(f => {
+          const [lat, lon, track, callsign, alt, vel, model] = f;
+          return `
+            <div class="flight-item" onclick="focusFlight(${lat}, ${lon}, '${callsign}', ${alt}, ${vel}, '${model || ''}')">
+              <span class="flight-callsign">${callsign || 'N/A'} <span style="font-size: 9px; color: #64748b;">${model || ''}</span></span>
+              <span class="flight-meta">${Math.round(alt)}m &bull; ${Math.round(vel)}m/s</span>
+            </div>
+          `;
+        }).join('');
+      }
+
+      // Render Map Markers for filtered flights
+      flightsLayer.clearLayers();
+      filtered.slice(0, 600).forEach(f => {
+        const [lat, lon, track, callsign, alt, vel, model] = f;
+        const color = alt < 3000 ? '#facc15' : alt < 8000 ? '#38bdf8' : '#818cf8';
+        L.circleMarker([lat, lon], {
+          radius: alt < 3000 ? 4 : 3,
+          fillColor: color,
+          color: '#ffffff',
+          weight: 0.5,
+          opacity: 0.9,
+          fillOpacity: 0.8
+        }).addTo(flightsLayer).bindTooltip(`<b>${callsign}</b> (${model || ''})<br>Alt: ${alt}m | Spd: ${vel}m/s`, { direction: 'top' });
+      });
+    }
+
     // Colormap for waterfall (Navy -> Cyan -> Yellow -> Red)
     function getColor(val) {
       const v = val / 255.0;
@@ -278,8 +439,8 @@
       if (!b64) return;
       try {
         const raw = atob(b64);
-        const w = 64;
-        const h = 32;
+        const w = 192;
+        const h = 96;
         const imgData = specCtx.createImageData(w, h);
         for (let y = 0; y < h; y++) {
           for (let x = 0; x < w; x++) {
@@ -302,7 +463,7 @@
           overlay.innerText = `🎯 TRACKING CURVE: f0=${signature.f0}Hz | v=${signature.v_est}m/s | Slant=${signature.slant_m}m`;
           overlay.style.color = '#ef4444';
         } else {
-          overlay.innerText = 'Continuous background spectrum';
+          overlay.innerText = 'High-Resolution Acoustic Spectrum';
           overlay.style.color = '#64748b';
         }
       } catch (err) {
@@ -466,20 +627,10 @@
           document.getElementById('dopplerState').innerText = 'None';
         }
 
-        // Render Active Aircraft on Map
-        flightsLayer.clearLayers();
-        if (data.flights && data.flights.length > 0) {
-          data.flights.forEach(f => {
-            const [lat, lon, track, callsign, alt, vel] = f;
-            L.circleMarker([lat, lon], {
-              radius: 3,
-              fillColor: '#38bdf8',
-              color: '#0284c7',
-              weight: 1,
-              opacity: 0.8,
-              fillOpacity: 0.7
-            }).addTo(flightsLayer).bindTooltip(`<b>${callsign}</b><br>Alt: ${alt}m | Spd: ${vel}m/s`, { direction: 'top' });
-          });
+        // Update flight explorer
+        if (data.flights) {
+          rawFlights = data.flights;
+          updateFlightFilter();
         }
 
         // Render Probability Heatmap

@@ -245,7 +245,8 @@ class TrackerEngine:
 
     def _update_waterfall_thumbnail(self, clean_spec: np.ndarray, freqs: np.ndarray, times: np.ndarray) -> None:
         try:
-            target_shape = (32, 64)
+            # High-resolution waterfall: 96 frequency bins x 192 time steps
+            target_shape = (96, 192)
             zoom_factors = (target_shape[0] / clean_spec.shape[0], target_shape[1] / clean_spec.shape[1])
             resampled = ndimage.zoom(clean_spec, zoom_factors, order=1)
             max_val = max(1.0, float(np.percentile(resampled, 99)))
@@ -378,8 +379,9 @@ class TrackerEngine:
                     f.callsign or f.icao24,
                     round(f.altitude_m, 0),
                     round(f.velocity_mps or 0.0, 1),
+                    f.origin_country or "",
                 ]
-                for f in self.active_flights[:800]
+                for f in self.active_flights[:1500]
             ]
 
             return {

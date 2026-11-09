@@ -14,63 +14,94 @@ logger = logging.getLogger(__name__)
 
 
 class FlightRadar24Provider:
-    """Fetches live aircraft state vectors from Flightradar24's live feeds."""
+    """Fetches live aircraft state vectors directly from Flightradar24's live feeds with rate control."""
+
+    FEED_URL = "https://data-cloud.flightradar24.com/zones/fcgi/feed.js"
+    HEADERS = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0",
+        "Accept": "application/json",
+        "Referer": "https://www.flightradar24.com/",
+    }
+
+    # Primary coverage zones (lat_max, lat_min, lon_min, lon_max)
+    ZONES = {
+        "North America": "70,15,-165,-55",
+        "Europe": "70,30,-25,45",
+    }
 
     def __init__(self):
-        from FlightRadarAPI import FlightRadar24API
-        self.fr_api = FlightRadar24API()
-        self.zones = self.fr_api.get_zones()
+        self._last_zone_idx = 0
 
     def fetch_states(self) -> List[AircraftState]:
-        """Fetch active airborne flights across primary zones (North America, Europe, Asia)."""
+        """Fetch active airborne flights across coverage zones."""
         states: List[AircraftState] = []
-        target_zones = ["northamerica", "europe", "asia"]
         now = time.time()
+        seen_keys = set()
 
-        for z_name in target_zones:
-            if z_name not in self.zones:
-                continue
+        for name, bounds in self.ZONES.items():
+            params = {
+                "bounds": bounds,
+                "faa": "1",
+                "satellite": "1",
+                "mlat": "1",
+                "flarm": "1",
+                "adsb": "1",
+                "gnd": "0",
+                "air": "1",
+                "vehicles": "0",
+                "estimated": "1",
+            }
             try:
-                bounds = self.fr_api.get_bounds(self.zones[z_name])
-                flights = self.fr_api.get_flights(bounds=bounds)
-                for f in flights:
-                    # Skip grounded planes
-                    if getattr(f, "on_ground", 0) == 1:
-                        continue
+                res = requests.get(self.FEED_URL, params=params, headers=self.HEADERS, timeout=6)
+                if res.status_code == 200:
+                    data = res.json()
+                    for k, v in data.items():
+                        if not isinstance(v, list) or len(v) < 13:
+                            continue
+                        if k in seen_keys:
+                            continue
+                        seen_keys.add(k)
 
-                    # Flightradar24 units: altitude in feet, ground speed in knots
-                    alt_ft = getattr(f, "altitude", 0) or 0
-                    alt_m = alt_ft * 0.3048
-                    speed_kts = getattr(f, "ground_speed", 0) or 0
-                    speed_mps = speed_kts * 0.514444
+                        # FR24 array format:
+                        # 0: hex/modeS, 1: lat, 2: lon, 3: track, 4: alt_ft, 5: speed_kts,
+                        # 6: squawk, 7: radar_id, 8: model, 9: reg, 10: time,
+                        # 11: origin, 12: dest, 13: flight/callsign
+                        lat, lon = v[1], v[2]
+                        if lat is None or lon is None:
+                            continue
 
-                    # Only consider airborne moving aircraft
-                    if speed_mps < 20:
-                        continue
+                        alt_ft = v[4] or 0
+                        alt_m = alt_ft * 0.3048
+                        speed_kts = v[5] or 0
+                        speed_mps = speed_kts * 0.514444
 
-                    vert_fpm = getattr(f, "vertical_speed", 0) or 0
-                    vert_mps = vert_fpm * 0.00508
+                        if speed_mps < 18:
+                            continue
 
-                    states.append(
-                        AircraftState(
-                            icao24=str(getattr(f, "icao_24bit", "") or getattr(f, "id", "")),
-                            callsign=getattr(f, "callsign", "") or getattr(f, "registration", ""),
-                            origin_country="FR24",
-                            time_position=int(getattr(f, "time", now) or now),
-                            last_contact=int(now),
-                            longitude=float(f.longitude),
-                            latitude=float(f.latitude),
-                            baro_altitude_m=alt_m,
-                            on_ground=False,
-                            velocity_mps=speed_mps,
-                            track_deg=float(getattr(f, "heading", 0) or 0),
-                            vertical_rate_mps=vert_mps,
-                            geo_altitude_m=alt_m,
-                            timestamp=now,
+                        callsign = v[13] or v[9] or v[8] or k
+                        model_type = v[8] or ""
+
+                        states.append(
+                            AircraftState(
+                                icao24=str(k),
+                                callsign=str(callsign).strip(),
+                                origin_country=model_type or "FR24",
+                                time_position=int(v[10] or now),
+                                last_contact=int(now),
+                                longitude=float(lon),
+                                latitude=float(lat),
+                                baro_altitude_m=alt_m,
+                                on_ground=False,
+                                velocity_mps=speed_mps,
+                                track_deg=float(v[3] or 0.0),
+                                vertical_rate_mps=0.0,
+                                geo_altitude_m=alt_m,
+                                timestamp=now,
+                            )
                         )
-                    )
+                time.sleep(0.2)
             except Exception as e:
-                logger.warning("FR24 fetch for zone %s failed: %s", z_name, e)
+                logger.warning("FR24 fetch for %s failed: %s", name, e)
 
         logger.info("Flightradar24 fetched %d active airborne flights", len(states))
         return states
@@ -79,16 +110,13 @@ class FlightRadar24Provider:
 class AdsbFiProvider:
     """Fetches live aircraft state vectors from adsb.fi open community receivers."""
 
-    def __init__(self, lat: float = 40.0, lon: float = -74.0, dist_nm: int = 250):
-        self.lat = lat
-        self.lon = lon
-        self.dist_nm = dist_nm
+    def __init__(self):
+        pass
 
     def fetch_states(self) -> List[AircraftState]:
-        """Fetch active flights from adsb.fi."""
+        """Fetch active flights from adsb.fi across major regions."""
         states: List[AircraftState] = []
         now = time.time()
-        # Sample across major hub regions (US East, US West, Europe Central)
         probe_centers = [
             (40.7, -74.0),   # New York / US Northeast
             (34.0, -118.2),  # Los Angeles / US West
@@ -117,20 +145,22 @@ class AdsbFiProvider:
 
                         speed_kts = ac.get("gs") or 0.0
                         speed_mps = speed_kts * 0.514444
-                        if speed_mps < 20:
+                        if speed_mps < 18:
                             continue
 
-                        # Altitude in feet
                         alt_ft = ac.get("alt_geom") or ac.get("alt_baro") or 0.0
                         if isinstance(alt_ft, str):
                             continue
                         alt_m = alt_ft * 0.3048
 
+                        desc = ac.get("desc") or ac.get("t") or "adsb.fi"
+                        callsign = ac.get("flight") or ac.get("r") or hex_id
+
                         states.append(
                             AircraftState(
                                 icao24=hex_id,
-                                callsign=(ac.get("flight") or ac.get("r") or "").strip(),
-                                origin_country=ac.get("desc") or "adsb.fi",
+                                callsign=str(callsign).strip(),
+                                origin_country=str(desc),
                                 time_position=int(now),
                                 last_contact=int(now),
                                 longitude=float(lon),
