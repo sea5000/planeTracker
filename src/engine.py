@@ -307,27 +307,40 @@ class TrackerEngine:
 
         new_points: List[HeatmapPoint] = []
         for flight in candidate_flights[:60]:
-            r_km = min(12.0, max(1.5, sig.estimated_slant_m / 1000.0))
+            track_rad = math.radians(flight.track_deg or 0.0)
+            cos_lat = math.cos(math.radians(flight.latitude))
+            if abs(cos_lat) < 1e-4:
+                continue
+
+            # Query elevation underneath flight to estimate true AGL height
+            elevations = self.dem.get_elevations([(flight.latitude, flight.longitude)])
+            ground_alt = elevations[0] if elevations else 0.0
+            height_agl = max(50.0, flight.altitude_m - ground_alt)
+
+            # Ground offset perpendicular to flight path at CPA: d_ground = sqrt(d_slant^2 - h_agl^2)
+            slant_m = max(height_agl, min(15000.0, sig.estimated_slant_m))
+            d_ground_m = math.sqrt(max(0.0, slant_m ** 2 - height_agl ** 2))
+            d_ground_km = d_ground_m / 1000.0
+
+            # Bilateral normal ground positions (Port, Starboard, and Directly Underneath)
             candidate_coords = []
-            for angle in np.linspace(0, 2 * np.pi, 12, endpoint=False):
-                d_lat = (r_km / 111.0) * math.cos(angle)
-                d_lon = (r_km / (111.0 * math.cos(math.radians(flight.latitude)))) * math.sin(angle)
+            for side_sign in [-1.0, 1.0, 0.0]:
+                bearing = track_rad + (side_sign * (math.pi / 2.0))
+                dist_km = d_ground_km if side_sign != 0 else 0.0
+                d_lat = (dist_km / 111.0) * math.cos(bearing)
+                d_lon = (dist_km / (111.0 * cos_lat)) * math.sin(bearing)
                 candidate_coords.append((flight.latitude + d_lat, flight.longitude + d_lon))
 
-            elevations = self.dem.get_elevations(candidate_coords)
-
-            for (c_lat, c_lon), ground_alt in zip(candidate_coords, elevations):
-                true_height = max(50.0, flight.altitude_m - ground_alt)
-                if true_height < 15000.0:
-                    new_points.append(
-                        HeatmapPoint(
-                            lat=c_lat,
-                            lon=c_lon,
-                            weight=sig.confidence,
-                            flight_id=flight.icao24,
-                            callsign=flight.callsign,
-                        )
+            for c_lat, c_lon in candidate_coords:
+                new_points.append(
+                    HeatmapPoint(
+                        lat=c_lat,
+                        lon=c_lon,
+                        weight=sig.confidence,
+                        flight_id=flight.icao24,
+                        callsign=flight.callsign,
                     )
+                )
 
         with self._lock:
             if self.heatmap and new_points:
