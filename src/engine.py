@@ -244,8 +244,14 @@ class TrackerEngine:
                     continue
 
                 recent_audio = self.audio.get_latest(45.0)
-                rms = self.audio.current_rms
-                peak = self.audio.current_peak
+                if len(recent_audio) > 0:
+                    rms = float(np.sqrt(np.mean(recent_audio ** 2)))
+                    peak = float(np.max(np.abs(recent_audio)))
+                    self.audio.current_rms = rms
+                    self.audio.current_peak = peak
+                else:
+                    rms = self.audio.current_rms
+                    peak = self.audio.current_peak
 
                 now = time.time()
                 if now - self._last_log_time >= 5.0:

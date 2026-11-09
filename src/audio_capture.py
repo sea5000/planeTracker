@@ -112,8 +112,13 @@ class AudioCaptureStream:
             pass
 
         # 2. Add pre-recorded test clips if present
-        if os.path.exists("TestAudioClip.m4a"):
-            devices.append({"id": "file:TestAudioClip.m4a", "name": "📁 TestAudioClip.m4a (Recorded Flyover)", "type": "file"})
+        for f in sorted(os.listdir(".")):
+            if f.endswith((".m4a", ".wav", ".mp3")) and not f.startswith("."):
+                devices.append({
+                    "id": f"file:{f}",
+                    "name": f"📁 {f} (Audio Recording)",
+                    "type": "file",
+                })
         if os.path.exists("cache/simulated_flyover.wav"):
             devices.append({"id": "file:cache/simulated_flyover.wav", "name": "⚡ Synthetic Simulation Flyover", "type": "file"})
 
