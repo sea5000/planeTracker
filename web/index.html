@@ -335,6 +335,7 @@
     let heatLayer = null;
     let markersLayer = L.layerGroup().addTo(map);
     let flightsLayer = L.layerGroup().addTo(map);
+    const mapCanvasRenderer = L.canvas({ padding: 0.5 });
     let devicesLoaded = false;
     let flightSourcesLoaded = false;
 
@@ -386,29 +387,30 @@
 
       document.getElementById('filteredCount').innerText = `${filtered.length} shown`;
 
-      // Render HUD flight list (first 50 items)
+      // Render HUD flight list (first 100 items)
       const listEl = document.getElementById('flightList');
       if (filtered.length === 0) {
         listEl.innerHTML = '<div style="padding: 10px; text-align: center; color: #64748b; font-size: 11px;">No flights match filter</div>';
       } else {
-        listEl.innerHTML = filtered.slice(0, 50).map(f => {
+        listEl.innerHTML = filtered.slice(0, 100).map(f => {
           const [lat, lon, track, callsign, alt, vel, model] = f;
           return `
             <div class="flight-item" onclick="focusFlight(${lat}, ${lon}, '${callsign}', ${alt}, ${vel}, '${model || ''}')">
-              <span class="flight-callsign">${callsign || 'N/A'} <span style="font-size: 9px; color: #64748b;">${model || ''}</span></span>
+              <span class="flight-callsign">${callsign || 'N/A'} <span style="font-size: 9px; color: #38bdf8;">${model || ''}</span></span>
               <span class="flight-meta">${Math.round(alt)}m &bull; ${Math.round(vel)}m/s</span>
             </div>
           `;
         }).join('');
       }
 
-      // Render Map Markers for filtered flights
+      // Render Map Markers for ALL filtered flights using hardware-accelerated canvas
       flightsLayer.clearLayers();
-      filtered.slice(0, 600).forEach(f => {
+      filtered.forEach(f => {
         const [lat, lon, track, callsign, alt, vel, model] = f;
         const color = alt < 3000 ? '#facc15' : alt < 8000 ? '#38bdf8' : '#818cf8';
         L.circleMarker([lat, lon], {
-          radius: alt < 3000 ? 4 : 3,
+          renderer: mapCanvasRenderer,
+          radius: alt < 3000 ? 3.5 : 2.5,
           fillColor: color,
           color: '#ffffff',
           weight: 0.5,

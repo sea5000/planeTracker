@@ -391,7 +391,7 @@ class TrackerEngine:
 
     def get_state(self) -> dict:
         with self._lock:
-            sampled_flights = [
+            all_flights = [
                 [
                     round(f.latitude, 3),
                     round(f.longitude, 3),
@@ -401,7 +401,7 @@ class TrackerEngine:
                     round(f.velocity_mps or 0.0, 1),
                     f.origin_country or "",
                 ]
-                for f in self.active_flights[:1500]
+                for f in self.active_flights
             ]
 
             return {
@@ -438,7 +438,7 @@ class TrackerEngine:
                     if self.current_signature
                     else None
                 ),
-                "flights": sampled_flights,
+                "flights": all_flights,
                 "heatmap": [
                     {
                         "lat": round(p.lat, 4),
