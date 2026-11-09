@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Acoustic Doppler Plane Locator</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html { width: 100%; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: #0b0f19; color: #f3f4f6; overflow: hidden; }
+    #map { width: 100vw; height: 100vh; position: absolute; z-index: 1; }
+    
+    .hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      z-index: 1000;
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 10px;
+      padding: 16px 20px;
+      width: 360px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+    }
+    .hud h1 { font-size: 16px; font-weight: 700; color: #38bdf8; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .hud .status-text { font-size: 13px; color: #94a3b8; margin-bottom: 14px; min-height: 36px; }
+    
+    .metric { display: flex; justify-content: space-between; font-size: 13px; margin: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 4px; }
+    .metric-label { color: #64748b; }
+    .metric-value { font-weight: 600; color: #e2e8f0; }
+
+    .convergence-bar-bg { width: 100%; height: 8px; background: #1e293b; border-radius: 4px; margin-top: 10px; overflow: hidden; }
+    .convergence-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #4ade80); transition: width 0.5s ease; }
+
+    .doppler-badge {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #1e293b;
+      color: #64748b;
+    }
+    .doppler-badge.active { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
+
+    .pulse {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      margin-right: 6px;
+      box-shadow: 0 0 8px #22c55e;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="hud">
+    <h1><span class="pulse"></span> Acoustic Plane Tracker</h1>
+    <div class="status-text" id="statusMsg">Connecting to local engine...</div>
+
+    <div class="metric">
+      <span class="metric-label">Monitored Flights</span>
+      <span class="metric-value" id="flightCount">0</span>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Candidate Locations</span>
+      <span class="metric-value" id="candidateCount">0</span>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Doppler Signature</span>
+      <span class="metric-value" id="dopplerState">None</span>
+    </div>
+    
+    <div style="margin-top: 12px; font-size: 12px; color: #94a3b8; display: flex; justify-content: space-between;">
+      <span>Geolocation Convergence</span>
+      <span id="convergencePct" style="font-weight: 600; color: #38bdf8;">0%</span>
+    </div>
+    <div class="convergence-bar-bg">
+      <div class="convergence-bar-fill" id="convergenceBar"></div>
+    </div>
+    
+    <div id="dopplerBadge" class="doppler-badge">PASSIVE LISTENING</div>
+  </div>
+
+  <script>
+    // Initialize Dark Leaflet Map
+    const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([30.0, 0.0], 3);
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      maxZoom: 19,
+      subdomains: 'abcd',
+    }).addTo(map);
+
+    let heatLayer = null;
+    let markersLayer = L.layerGroup().addTo(map);
+
+    async function pollState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+
+        // Update HUD text
+        document.getElementById('statusMsg').innerText = data.status || 'Active';
+        document.getElementById('flightCount').innerText = data.flight_count ? data.flight_count.toLocaleString() : '0';
+        document.getElementById('candidateCount').innerText = data.heatmap ? data.heatmap.length : '0';
+
+        const conv = Math.round((data.convergence || 0) * 100);
+        document.getElementById('convergencePct').innerText = conv + '%';
+        document.getElementById('convergenceBar').style.width = conv + '%';
+
+        const badge = document.getElementById('dopplerBadge');
+        if (data.doppler_active && data.signature) {
+          badge.className = 'doppler-badge active';
+          badge.innerText = `FLYOVER DETECTED: ${data.signature.f0}Hz @ ${data.signature.v_est}m/s`;
+          document.getElementById('dopplerState').innerText = `${data.signature.f0} Hz`;
+        } else {
+          badge.className = 'doppler-badge';
+          badge.innerText = 'PASSIVE LISTENING (SILENCE SIGNAL)';
+          document.getElementById('dopplerState').innerText = 'None';
+        }
+
+        // Update Heatmap
+        if (data.heatmap && data.heatmap.length > 0) {
+          const heatData = data.heatmap.map(p => [p.lat, p.lon, p.weight]);
+          if (heatLayer) {
+            heatLayer.setLatLngs(heatData);
+          } else {
+            heatLayer = L.heatLayer(heatData, {
+              radius: 28,
+              blur: 22,
+              maxZoom: 12,
+              gradient: { 0.2: '#0284c7', 0.5: '#eab308', 0.8: '#ef4444', 1.0: '#ffffff' }
+            }).addTo(map);
+          }
+
+          // If high convergence, auto-center on top candidate
+          if (conv > 40 && data.heatmap.length > 0) {
+            const top = data.heatmap[0];
+            markersLayer.clearLayers();
+            L.circleMarker([top.lat, top.lon], {
+              radius: 8,
+              fillColor: '#38bdf8',
+              color: '#ffffff',
+              weight: 2,
+              opacity: 1,
+              fillOpacity: 0.8
+            }).addTo(markersLayer).bindPopup(`<b>Top Candidate</b><br>Flight: ${top.callsign || top.flight_id}`).openPopup();
+          }
+        } else {
+          if (heatLayer) {
+            heatLayer.setLatLngs([]);
+          }
+          markersLayer.clearLayers();
+        }
+
+      } catch (err) {
+        console.warn('Polling error:', err);
+      }
+    }
+
+    setInterval(pollState, 1500);
+    pollState();
+  </script>
+</body>
+</html>
