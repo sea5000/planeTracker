@@ -16,6 +16,9 @@ build/
 *.raw
 *.wav
 *.mp3
+*.m4a
+TestAudioClip*
+transcript.txt
 data/
 cache/
 logs/
